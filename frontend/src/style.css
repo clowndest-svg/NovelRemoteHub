@@ -1,0 +1,89 @@
+:root {
+  --bg-deep: #0f0d0b;
+  --bg-panel: #17130f;
+  --bg-card: #1d1813;
+  --gold: #d8b16e;
+  --gold-bright: #f5dda9;
+  --gold-dim: rgba(216, 177, 110, 0.24);
+  --ink-border: rgba(216, 177, 110, 0.2);
+  --text-main: #f4ebd9;
+  --text-muted: #9f917c;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-deep);
+  color: var(--text-main);
+  font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.font-serif-tang {
+  font-family: "STZhongsong", "Songti SC", "STSong", "Noto Serif SC", "SimSun", serif;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #120f0c;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(216, 177, 110, 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(216, 177, 110, 0.55);
+}
+
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Dynamic Lighting Overlays */
+@keyframes light-flicker {
+  0%, 100% { opacity: 0.45; transform: scale(1); }
+  25% { opacity: 0.72; transform: scale(1.03); }
+  50% { opacity: 0.4; transform: scale(0.99); }
+  75% { opacity: 0.78; transform: scale(1.04); }
+}
+@keyframes light-pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.97); }
+  50% { opacity: 0.65; transform: scale(1.05); }
+}
+@keyframes light-flash {
+  0%, 12%, 100% { opacity: 0.08; }
+  4% { opacity: 0.7; }
+  8% { opacity: 0.42; }
+}
+@keyframes cam-slow-zoom-in {
+  0% { transform: scale(1.0); }
+  100% { transform: scale(1.05); }
+}
+@keyframes cam-gentle-sway {
+  0% { transform: scale(1.02) translate3d(-0.6%, 0, 0); }
+  50% { transform: scale(1.03) translate3d(0.6%, 0, 0); }
+  100% { transform: scale(1.02) translate3d(-0.6%, 0, 0); }
+}
