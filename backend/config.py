@@ -23,9 +23,10 @@ def _path(name: str, default: Path) -> Path:
 
 APP_ROOT = resolve_app_root()
 DATA_DIR = _path("COMIC_HUB_DATA_DIR", Path("/root/comic_hub_data") if IS_CLOUD else APP_ROOT / "data")
-WORKSPACE_ROOT = _path(
-    "COMIC_HUB_WORKSPACE_ROOT", DATA_DIR / "workspace" if IS_CLOUD else APP_ROOT / "JuQingChuangZuo"
-).resolve()
+WORKSPACE_ROOT = (_path("COMIC_HUB_WORKSPACE_ROOT", DATA_DIR / "workspace").resolve()
+                  if IS_CLOUD else APP_ROOT / "JuQingChuangZuo")
+if not IS_CLOUD and WORKSPACE_ROOT.resolve() != WORKSPACE_ROOT:
+    raise PermissionError("JuQingChuangZuo 必须是唐漫阁目录中的实际工作区")
 NOVEL_DATA_DIR = _path(
     "NOVEL_HUB_DATA_DIR", Path("/root/novel_hub_data") if IS_CLOUD else Path(r"D:\RuanJian\NovelRemoteHub")
 )

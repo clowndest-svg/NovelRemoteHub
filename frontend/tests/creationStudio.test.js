@@ -167,3 +167,134 @@ test('late catalog and out-of-order state updates never cross works; legacy page
   await s.click('阅读');
   assert.deepEqual(opened, [{ seriesId: 'boat', volumeNumber: 13, pageNumber: 1 }]);
 });
+
+function sampleTimelineConfig(overrides = {}) {
+  return {
+    schema_version: 'motion-timeline/v1',
+    runway_vh: 160,
+    camera_track: [
+      { t: 0, x: 0, y: 0, scale: 1, rotate: 0 },
+      { t: 1, x: -4, y: 2, scale: 1.2, rotate: 4 }
+    ],
+    layers: [
+      {
+        id: 'bg',
+        src: 'motion_01_bg.webp',
+        rect: [0, 0, 1, 1],
+        keyframes: [
+          { t: 0, x: 0, y: 0, scale: 1, rotate: 0, opacity: 1 },
+          { t: 1, x: -6, y: 0, scale: 1.05, rotate: 0, opacity: 1 }
+        ]
+      },
+      {
+        id: 'hero',
+        src: 'motion_01_hero.png',
+        rect: [0.2, 0.2, 0.5, 0.6],
+        keyframes: [
+          { t: 0, x: -10, y: 0, scale: 1, rotate: 0, opacity: 0.6 },
+          { t: 1, x: 10, y: 0, scale: 1.1, rotate: 0, opacity: 1 }
+        ]
+      }
+    ],
+    panel_mask: [
+      { t: 0, inset: [20, 20, 20, 20] },
+      { t: 1, inset: [0, 0, 0, 0] }
+    ],
+    ...overrides
+  };
+}
+
+test('completed volumes show remake entry on desktop, send remake:true, and preserve old edition readability', async t => {
+  const state = { series_id: 'river', desktop_dispatch: true, volumes: [vol(1, 'completed'), vol(2, 'completed')] };
+  const opened = [];
+  const s = mount(t, (path, opts) => {
+    if (path.startsWith('/api/creation/state?')) return state;
+    assert.equal(path, '/api/creation/start');
+    assert.deepEqual(JSON.parse(opts.body), { series_id: 'river', volume_number: 1, remake: true });
+    state.dispatch = { volume_number: 1, kind: 'remake', status: 'awaiting_user', requires_user_submit: true, task_id: 'remake01', draft_pages: 0 };
+    return { volume_number: 1, kind: 'remake', dispatch_status: 'awaiting_user', requires_user_submit: true, task_id: 'remake01' };
+  }, { seriesList: [series], onOpenReader: v => opened.push(v) });
+  await flush();
+  assert.ok(s.button('重制动态版'));
+  await s.click('阅读');
+  assert.deepEqual(opened, [{ seriesId: 'river', volumeNumber: 1, pageNumber: 1 }]);
+  await s.click('重制动态版');
+  assert.match(s.text(), /重制 第 1 卷/);
+  assert.match(s.text(), /旧版可读/);
+  assert.ok(!s.button('重制动态版'), 'active dispatch blocks starting another remake');
+});
+
+test('timeline draft review shares MotionTimelineStage with 0-100 scrubbing, interaction gate, static toggle and layer fallback', async t => {
+  const token = 'f'.repeat(64);
+  const timeline = sampleTimelineConfig({
+    interaction: { trigger: 'click', label: '点此聚能', at_t: 0.5 },
+    audio: { src: 'motion_01_sfx.mp3', at_t: 0.5, gain: 0.7 }
+  });
+  const state = {
+    series_id: 'river',
+    desktop_dispatch: false,
+    volumes: [vol(1, 'completed')],
+    dispatch: { status: 'review_ready', kind: 'remake', task_id: 'remakejob', volume_number: 1, draft_pages: 1 }
+  };
+  let failHeroLayer = false;
+  const s = mount(t, (path, opts) => {
+    if (path.includes('/state?')) return state;
+    if (path === '/api/creation/draft/river/1') {
+      return {
+        kind: 'remake',
+        files: ['page_01.png'],
+        review_token: token,
+        task_id: 'remakejob',
+        pages: [{ image: 'page_01.png', page_number: 1, title: '量子初现', motion_config: timeline }]
+      };
+    }
+    if (path.endsWith('/motion_01_hero.png') && failHeroLayer) return new Response('missing', { status: 404 });
+    if (path.startsWith('/api/creation/draft/river/1/')) return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    assert.equal(path, '/api/creation/publish/river/1');
+    assert.deepEqual(JSON.parse(opts.body), { review_token: token });
+    return { ok: true };
+  });
+  await flush();
+  await s.click('查看候选原图');
+  assert.match(s.text(), /第 1 卷重制校样/);
+
+  const compositeImg = () => s.nodes('img').find(n => n.props.alt?.includes('page_01.png'));
+  const layerImgs = () => s.nodes('img').filter(n => n.props.class === 'timeline-layer-img');
+  assert.equal(layerImgs().length, 2);
+  for (const img of layerImgs()) img.props.onLoad();
+  compositeImg().props.onLoad();
+  await flush();
+
+  const slider = s.nodes('input').find(n => n.props.type === 'range');
+  assert.ok(slider);
+  slider.props.onInput({ target: { value: '80' } });
+  await flush();
+  // Gated at at_t = 0.5 (halfway inset = 10%)
+  const maskNode = () => s.nodes('div').find(n => String(n.props.class || '').includes('timeline-mask-viewport'));
+  assert.equal(maskNode().props.style.clipPath, 'inset(10% 10% 10% 10%)');
+  assert.ok(s.button('点此聚能'));
+  assert.ok(s.button('跳过'));
+
+  // Complete interaction unlocks progress to 80% (inset = 4%)
+  await s.click('点此聚能');
+  assert.equal(maskNode().props.style.clipPath, 'inset(4% 4% 4% 4%)');
+
+  // Toggle static composite vs motion preview
+  await s.click('合成原图');
+  assert.equal(maskNode(), undefined);
+  await s.click('动效预览');
+  assert.ok(maskNode());
+
+  // Re-open with missing layer: falls back to composite artwork and still allows manual confirmation & publish
+  failHeroLayer = true;
+  await s.nodes('button').find(n => n.props['aria-label'] === '关闭').props.onClick();
+  await flush();
+  await s.click('查看候选原图');
+  assert.match(s.text(), /当前显示合成原图作为降级对照/);
+  assert.equal(maskNode(), undefined);
+  compositeImg().props.onLoad();
+  await flush();
+  await s.click('确认这张原图');
+  await s.click('验收通过，发布整卷');
+  assert.equal(s.calls.filter(([p]) => p.includes('/publish/')).length, 1);
+});

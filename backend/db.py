@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
-from backend.comic_publication import POLICY, published_files
+from backend.comic_publication import ACTIVE_EDITION, POLICY, active_edition, load_json, published_files
+from backend.comic_timeline import SCHEMA
 from backend.config import COMICS_DIR, DB_PATH, NOVEL_DATA_DIR, NOVELS_DIR, assert_in_creation_workspace
 from backend.redis_mgr import redis_mgr
 
@@ -597,7 +598,10 @@ def sync_workspace_comics() -> None:
                     vol_title = vol_meta.get("title", f"第{vol_num}卷")
                     vol_summary = vol_meta.get("summary", "")
 
-                    script_path = vol_dir / "script.json"
+                    edition = active_edition(vol_dir, planned_pages)
+                    content_dir = edition[0] if edition else vol_dir
+                    url_prefix = f"/comics/{series_id}/{content_dir.relative_to(series_dir).as_posix()}"
+                    script_path = content_dir / "script.json"
                     status_path = vol_dir / "status.json"
                     page_files_map: dict[int, Path] = {}
                     if vol_dir.exists():
@@ -609,8 +613,12 @@ def sync_workspace_comics() -> None:
                                         page_files_map[pidx] = f
                                     except ValueError:
                                         pass
-                    gated_publication = (vol_dir / POLICY).is_file()
-                    if gated_publication:
+                    gated_publication = edition is not None or (vol_dir / POLICY).is_file()
+                    if edition:
+                        page_files_map = edition[1]
+                        conn.execute("DELETE FROM pages WHERE series_id=? AND volume_number=? AND (page_number<1 OR page_number>?)",
+                                     (series_id, vol_num, planned_pages))
+                    elif gated_publication:
                         page_files_map = published_files(vol_dir, planned_pages)
                         # Remove data left by an earlier unvalidated scan.
                         if not page_files_map:
@@ -685,7 +693,7 @@ def sync_workspace_comics() -> None:
                                     resolved_file = cand
                                     break
                         has_img = 1 if resolved_file is not None else 0
-                        rel_url = f"/comics/{series_id}/{vol_dir_name}/{resolved_file.name}" if resolved_file else ""
+                        rel_url = f"{url_prefix}/{resolved_file.name}" if resolved_file else ""
                         conn.execute(
                             """
                             INSERT INTO pages(series_id, volume_number, page_number, title, narration, dialogue, prompt, image_rel_path, has_image, motion_config_json, bubbles_json)
@@ -719,7 +727,7 @@ def sync_workspace_comics() -> None:
                     known_pages = {int(p["page"]) for p in pages_data}
                     for p_num, png in sorted(page_files_map.items()):
                         if p_num not in known_pages:
-                            rel_url = f"/comics/{series_id}/{vol_dir_name}/{png.name}"
+                            rel_url = f"{url_prefix}/{png.name}"
                             default_motion = {
                                 "camera": "slow_zoom_in",
                                 "duration_ms": 6000,
@@ -957,8 +965,10 @@ def update_page_motion(series_id: str, volume_number: int, page_number: int, mot
         script_path = assert_in_creation_workspace(folder / row["vol_dir"] / "script.json")
         if not script_path.is_relative_to(folder) or not script_path.is_file():
             raise ValueError("本机缺少该卷的分镜脚本，未保存动效")
-        if (script_path.parent / POLICY).is_file():
+        if (script_path.parent / POLICY).is_file() or (script_path.parent / ACTIVE_EDITION).is_file():
             raise ValueError("审核卷的分镜不能原地改写；本次动效仅供预览")
+        if motion_config.get("schema_version") == SCHEMA:
+            raise ValueError("动态分镜须通过创作工坊逐页验收后发布")
         script = json.loads(script_path.read_text(encoding="utf-8"))
         page = next((p for p in script.get("pages", []) if int(p.get("page", -1)) == page_number), None)
         if page is None:
@@ -1134,6 +1144,24 @@ def _build_chapter_comic_map(
         (sid,),
     ).fetchall()
     vol_map = {int(v["volume_number"]): dict(v) for v in vols}
+    declared = {}
+    mapped_volumes = set()
+    try:
+        outline = load_json(assert_in_creation_workspace(COMICS_DIR / sid / "master_outline.json"))
+        for volume in outline.get("volumes", []):
+            number = int(volume["volume"])
+            files = volume.get("source_chapter_files")
+            if number not in vol_map or not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+                continue
+            mapped_volumes.add(number)
+            page_count = int(vol_map[number]["planned_pages"])
+            for index, chapter in enumerate(files):
+                start = index * page_count // len(files) + 1
+                end = max(start, (index + 1) * page_count // len(files))
+                declared[chapter] = (number, start, end)
+    except (KeyError, OSError, TypeError, ValueError):
+        declared.clear()
+        mapped_volumes.clear()
     changan_scene_ranges = {
         1: (1, 1, 4, "雪夜井边初遇 · 灶火暖姜汤"),
         2: (1, 2, 7, "雪林追兵与老井契约"),
@@ -1148,14 +1176,19 @@ def _build_chapter_comic_map(
             continue
         m = re.search(r"第(\d+)章", fname)
         cnum = int(m.group(1)) if m else idx
-        if sid == "changan_fox" and cnum in changan_scene_ranges:
+        if fname in declared:
+            vnum, p_start, p_end = declared[fname]
+            slabel = f"第{vnum}卷 · 对应动态漫"
+        elif sid == "changan_fox" and cnum in changan_scene_ranges:
             vnum, p_start, p_end, slabel = changan_scene_ranges[cnum]
         else:
-            vnum = min(max(vol_map.keys() or [1]), max(1, (cnum - 1) // 5 + 1))
+            vnum = max(1, (cnum - 1) // 5 + 1)
             p_start = ((cnum - 1) % 5) * 4 + 1
             p_end = p_start + 3
             slabel = f"第{vnum}卷 · 对应动态漫"
         vinfo = vol_map.get(vnum, {})
+        if not vinfo or vnum in mapped_volumes and fname not in declared:
+            continue
         completed = int(vinfo.get("completed_pages") or 0)
         mapping[fname] = {
             "series_id": sid,

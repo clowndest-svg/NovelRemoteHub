@@ -3,19 +3,23 @@ import hashlib
 import json
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlparse
 
 from PIL import Image
+from backend.comic_timeline import ASSET_FILE, MAX_PAGE_BYTES, timeline_assets, validate_asset
 
 POLICY = "publication-policy.json"
 MANIFEST = "publication.json"
 RECEIPT = "chatgpt-downloads.json"  # old browser drafts only
 CODEX_RECEIPT = "codex-artifacts.json"
 IMAGE_FILE = re.compile(r"page_([0-9]{2,})\.(png|jpg|jpeg|webp)$", re.I)
+ACTIVE_EDITION = "active-edition.json"
+EDITION_DIR = re.compile(r"rev_[0-9a-f]{32}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def plain_path(path: Path) -> Path:
@@ -71,7 +75,8 @@ def published_files(volume_dir: Path, expected_pages: int) -> dict[int, Path]:
     try:
         m = load_json(volume_dir / MANIFEST)
         files = m["files"]
-        if m.get("version") != 1 or not isinstance(files, dict) or len(files) != expected_pages:
+        version = m.get("version")
+        if version not in (1, 2) or not isinstance(files, dict) or len(files) != expected_pages:
             return {}
         result = {}
         for name, digest in files.items():
@@ -79,13 +84,84 @@ def published_files(volume_dir: Path, expected_pages: int) -> dict[int, Path]:
             if not match or not matches(name, digest):
                 return {}
             result[int(match[1])] = volume_dir / name
-        if set(result) == set(range(1, expected_pages + 1)) and all(
-            matches(name, m["metadata"][name]) for name in ("script.json", "story.md")
-        ):
-            return result
+        if set(result) != set(range(1, expected_pages + 1)) or not all(
+                matches(name, m["metadata"][name]) for name in ("script.json", "story.md")):
+            return {}
+        if version == 2:
+            if not EDITION_DIR.fullmatch(volume_dir.name):
+                return {}
+            assets = m["assets"]
+            if not isinstance(assets, dict) or not assets or not all(
+                    ASSET_FILE.fullmatch(name) and matches(name, digest) for name, digest in assets.items()):
+                return {}
+        return result
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return {}
+
+
+def edition_names(pointer: dict) -> tuple[str, str | None]:
+    current, previous = pointer.get("edition"), pointer.get("previous")
+    if (pointer.get("version") != 1 or not isinstance(current, str) or not EDITION_DIR.fullmatch(current)
+            or (previous is not None and (not isinstance(previous, str) or not EDITION_DIR.fullmatch(previous)
+                                          or current == previous))):
+        raise ValueError("动态卷版本指针无效")
+    return current, previous
+
+
+def active_edition(volume_dir: Path, expected_pages: int) -> tuple[Path, dict[int, Path]] | None:
+    pointer = volume_dir / ACTIVE_EDITION
+    if not pointer.is_file():
+        return None
+    try:
+        names = edition_names(load_json(pointer))
+        for name in filter(None, names):
+            directory = volume_dir / name
+            pages = published_files(directory, expected_pages)
+            if pages:
+                return directory, pages
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def verify_edition(directory: Path, expected_pages: int) -> None:
+    pages = published_files(directory, expected_pages)
+    if not pages:
+        raise ValueError("动态卷的原图、脚本或动效素材尚未完整上传")
+    manifest = load_json(directory / MANIFEST)
+    if manifest.get("version") != 2:
+        raise ValueError("动态卷需要版本封存清单")
+    script = load_json(directory / "script.json")
+    rows = script.get("pages")
+    if (script.get("total_pages") != expected_pages or not isinstance(rows, list)
+            or len(rows) != expected_pages):
+        raise ValueError("动态卷的页数不符合大纲")
+    files = set()
+    for number, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or row.get("page") != number or row.get("image") != pages[number].name:
+            raise ValueError("动态卷的静态页与分镜编号不一致")
+        names = timeline_assets(row.get("motion_config"), number, required=True)
+        if sum(plain_path(directory / name).stat().st_size for name in names) > MAX_PAGE_BYTES:
+            raise ValueError("动态卷的单页素材超出限制")
+        files.update(names)
+    if files != set(manifest["assets"]):
+        raise ValueError("动态卷的封存素材与分镜不一致")
+
+
+def edition_asset_is_public(volume: Path, edition: str, name: str) -> bool:
+    try:
+        if edition not in edition_names(load_json(volume / ACTIVE_EDITION)):
+            return False
+        manifest = load_json(volume / edition / MANIFEST)
+        if manifest.get("version") != 2 or not (IMAGE_FILE.fullmatch(name) or ASSET_FILE.fullmatch(name)):
+            return False
+        digest = (manifest["files"] | manifest["assets"]).get(name)
+        path = plain_path(volume / edition / name)
+        stat = path.stat()
+        return _published_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino) == digest
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
 
 
 def _valid_thread(url: str) -> bool:
@@ -128,14 +204,18 @@ class Review:
     cover_hash: str
     story: str
     pages: list[dict]
+    assets: dict[str, str] = field(default_factory=dict)
 
     def token(self, task_key: str) -> str:
-        content = json.dumps([task_key, self.files, self.metadata, self.cover_hash], sort_keys=True).encode()
+        fields = [task_key, self.files, self.metadata, self.cover_hash]
+        if self.assets:
+            fields.append(self.assets)
+        content = json.dumps(fields, sort_keys=True).encode()
         return hashlib.sha256(content).hexdigest()
 
 
 def inspect_draft(draft: Path, expected_pages: int, thread_url: str = "", *, task_id: str = "",
-                  require_cover: bool = False) -> Review:
+                  require_cover: bool = False, require_timeline: bool = False) -> Review:
     # The caller, never an untrusted draft, selects the protocol. A browser
     # receipt cannot satisfy a new Codex job, nor can an old job ID be reused.
     if expected_pages < 1:
@@ -171,6 +251,10 @@ def inspect_draft(draft: Path, expected_pages: int, thread_url: str = "", *, tas
         raise ValueError("缺少本卷剧本")
 
     hashes: dict[str, str] = {}
+    asset_hashes: dict[str, str] = {}
+    declared_assets = receipt.get("assets", {}) if task_id else {}
+    if not isinstance(declared_assets, dict):
+        raise ValueError("动态素材清单格式无效")
     sources: set[str] = set()
     seen_pixels = set() if task_id else None  # historical imports keep their original policy
 
@@ -202,6 +286,18 @@ def inspect_draft(draft: Path, expected_pages: int, thread_url: str = "", *, tas
                     not isinstance(bubbles, list) or not all(isinstance(b, dict) and isinstance(b.get("text"), str)
                                                             and b["text"].strip() for b in bubbles)):
                 raise ValueError(f"{label}缺少完整分镜、对白或显示配置")
+            total = 0
+            page_asset_hashes = set()
+            for asset in timeline_assets(page["motion_config"], number, required=require_timeline):
+                asset_path = plain_path(draft / asset)
+                total += validate_asset(asset_path)
+                asset_hash = file_digest(asset_path)
+                if asset_hash != declared_assets.get(asset) or asset_hash in page_asset_hashes:
+                    raise ValueError(f"{asset} 已变化、重复或未纳入候选清单")
+                asset_hashes[asset] = asset_hash
+                page_asset_hashes.add(asset_hash)
+            if total > MAX_PAGE_BYTES:
+                raise ValueError(f"{label}动态素材合计超过 12 MiB")
         else:
             legacy_source(entry, label)
         path = plain_path(draft / name)
@@ -212,6 +308,9 @@ def inspect_draft(draft: Path, expected_pages: int, thread_url: str = "", *, tas
         hashes[name] = digest
     if task_id and {p.name for p in draft.iterdir() if IMAGE_FILE.fullmatch(p.name)} != set(hashes):
         raise ValueError("存在清单之外的候选页，请移走多余版本后重新验收")
+    if (set(asset_hashes) != set(declared_assets) or set(asset_hashes) !=
+            {p.name for p in draft.iterdir() if ASSET_FILE.fullmatch(p.name)}):
+        raise ValueError("动态素材与候选清单或分镜不一致")
     cover_hash = ""
     if require_cover:
         record = receipt.get("cover")
@@ -223,7 +322,7 @@ def inspect_draft(draft: Path, expected_pages: int, thread_url: str = "", *, tas
             legacy_source(record, "封面")
         _check_image(cover, "png", "封面", seen_pixels)
     metadata = {"script.json": hashlib.sha256(script_bytes).hexdigest(), "story.md": hashlib.sha256(story_bytes).hexdigest()}
-    return Review(hashes, metadata, cover_hash, story, pages)
+    return Review(hashes, metadata, cover_hash, story, pages, asset_hashes)
 
 
 def validate_draft(draft: Path, expected_pages: int, thread_url: str = "", *, task_id: str = "",
@@ -241,16 +340,55 @@ def publish_draft(draft: Path, volume_dir: Path, expected_pages: int, thread_url
     require_publication(volume_dir)
     if plain_path(volume_dir / MANIFEST).exists():
         raise ValueError("本卷已有发布清单，不会覆盖原稿")
-    for name, digest in (review.files | review.metadata | ({"cover.png": review.cover_hash} if require_cover else {})).items():
-        target = plain_path((volume_dir.parent if name == "cover.png" else volume_dir) / name)
-        with NamedTemporaryFile(dir=target.parent, delete=False) as out:
-            temp = Path(out.name)
-        try:
-            shutil.copyfile(plain_path(draft / name), temp)
-            if file_digest(temp) != digest:
-                raise ValueError(f"{name} 在验收期间发生变化，请重新核对")
-            temp.replace(target)
-        finally:
-            temp.unlink(missing_ok=True)
+    for name, digest in (review.files | review.metadata).items():
+        _copy_sealed(draft / name, volume_dir / name, digest)
+    if require_cover:
+        _copy_sealed(draft / "cover.png", volume_dir.parent / "cover.png", review.cover_hash)
     # Readers and sync ignore staged bytes until the final manifest is committed.
     write_json(volume_dir / MANIFEST, {"version": 1, "files": review.files, "metadata": review.metadata})
+
+
+def _copy_sealed(source: Path, target: Path, digest: str) -> None:
+    plain_path(target)
+    with NamedTemporaryFile(dir=target.parent, delete=False) as out:
+        temp = Path(out.name)
+    try:
+        shutil.copyfile(plain_path(source), temp)
+        if file_digest(temp) != digest:
+            raise ValueError(f"{target.name} 在验收期间发生变化，请重新核对")
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def publish_edition(draft: Path, volume_dir: Path, expected_pages: int, *, task_id: str,
+                    require_cover: bool, expected_token: str, remake: bool) -> None:
+    review = inspect_draft(draft, expected_pages, task_id=task_id, require_cover=require_cover, require_timeline=True)
+    if expected_token != review.token(task_id):
+        raise ValueError("候选稿已变化，请重新打开验收并逐页确认")
+    name = f"rev_{task_id}"
+    if not EDITION_DIR.fullmatch(name):
+        raise ValueError("任务版本无效")
+    version = plain_path(volume_dir / name)
+    previous = active_edition(volume_dir, expected_pages)
+    manifest = {"version": 2, "files": review.files, "metadata": review.metadata, "assets": review.assets,
+                "kind": "remake" if remake else "new", "parent_edition": previous[0].name if previous else None}
+    seal = plain_path(version / MANIFEST)
+    if previous and previous[0] == version:
+        old = load_json(seal)
+        if any(old[k] != manifest[k] for k in ("files", "metadata", "assets")):
+            raise ValueError("这个版本已经封存")
+        return  # retry when publication was activated before task status was persisted
+    version.mkdir(parents=True, exist_ok=True)
+    if seal.exists():
+        if load_json(seal) != manifest:
+            raise ValueError("这个版本已封存，请建立新的候选稿")
+    else:
+        for filename, digest in (review.files | review.metadata | review.assets).items():
+            _copy_sealed(draft / filename, version / filename, digest)
+        write_json(seal, manifest)
+    verify_edition(version, expected_pages)
+    if require_cover:
+        _copy_sealed(draft / "cover.png", volume_dir.parent / "cover.png", review.cover_hash)
+    write_json(volume_dir / ACTIVE_EDITION, {"version": 1, "edition": name,
+                                           "previous": previous[0].name if previous else None})

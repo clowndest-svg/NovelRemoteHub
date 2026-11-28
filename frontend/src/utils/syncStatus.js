@@ -15,5 +15,5 @@ export async function syncWorkspace(request, { cloudWeb, retryCloudOnly = false 
   if (!await runStep(request, "/api/sync/db-now")) {
     return { retryCloudOnly: true, message: "工作区已刷新，但云端未同步。可点同步按钮重试云端。" };
   }
-  return { retryCloudOnly: false, message: "工作区和云端数据库均已同步。" };
+  return { retryCloudOnly: false, message: "工作区、云端动态漫画和数据库均已同步。" };
 }

@@ -9,13 +9,12 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from backend.config import IS_CLOUD, TASKS_DIR, assert_in_creation_workspace
+from backend.config import IS_CLOUD, TASKS_DIR, WORKSPACE_ROOT, assert_in_creation_workspace
 
 ENGINE = "codex_desktop"
 FAMILY = "OpenAI.Codex_2p2nqsd0c76g0"
 DOCS = "https://learn.chatgpt.com/docs/reference/commands"
 TASK_FILE = "COMIC_TASK.md"
-COMPOSER = f"请先阅读当前候选工作区中的 {TASK_FILE}，按说明用 Codex 生图功能创作本卷；如果不能生图，请停止并说明原因。"
 _PROBE = """
 $p = Get-AppxPackage -Name OpenAI.Codex | Where-Object PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0'
 if (-not $p) { exit 2 }
@@ -68,12 +67,16 @@ def get_model_catalog() -> dict:
 
 def open_draft(draft: Path) -> None:
     root = TASKS_DIR / "comic_drafts"
-    # Only open a newly allocated per-task folder, never the whole project or a
-    # caller-provided path outside it. Reject junctions/symlinks in the chain.
+    # The app always opens the fixed workspace; only the verified task can be
+    # named in the composer. Reject junctions/symlinks in the candidate chain.
     if (not draft.is_absolute() or assert_in_creation_workspace(draft) != draft or
             not draft.is_relative_to(root) or not re.fullmatch(r"[0-9a-f]{32}", draft.name) or
             not (draft / TASK_FILE).is_file() or (draft / TASK_FILE).resolve().parent != draft):
         raise ValueError("Codex 只能打开本次创作的专用候选工作区")
-    query = urlencode({"path": str(draft), "prompt": COMPOSER}, quote_via=quote)
+    task = (draft / TASK_FILE).relative_to(WORKSPACE_ROOT).as_posix()
+    write_root = draft.relative_to(WORKSPACE_ROOT).as_posix()
+    prompt = (f"仅在当前 JuQingChuangZuo 工作区创作。读取 {task} 完成本卷，"
+              f"只将创作文件写入 {write_root}，使用随任务提供的原著副本与参考资料。")
+    query = urlencode({"path": str(WORKSPACE_ROOT), "prompt": prompt}, quote_via=quote)
     if _windows(_LAUNCH, "codex://new?" + query).returncode:
         raise RuntimeError("无法打开官方 Codex 桌面端；请检查其安装、协议注册及交互式桌面后重试")

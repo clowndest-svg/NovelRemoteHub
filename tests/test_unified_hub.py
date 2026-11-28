@@ -427,8 +427,10 @@ class UnifiedHubIntegrationTests(unittest.TestCase):
             from urllib.parse import parse_qs, urlparse
             link = urlparse(desktop.call_args.args[1])
             self.assertEqual((link.scheme, link.netloc), ("codex", "new"))
-            self.assertEqual(parse_qs(link.query), {"path": [str(draft)], "prompt": [comic_agent.COMPOSER]})
-            self.assertNotIn(book, comic_agent.COMPOSER)
+            args = parse_qs(link.query)
+            self.assertEqual(args["path"], [str(self.cfg.WORKSPACE_ROOT)])
+            self.assertIn((draft / comic_agent.TASK_FILE).relative_to(self.cfg.WORKSPACE_ROOT).as_posix(), args["prompt"][0])
+            self.assertNotIn(book, args["prompt"][0])
             self.assertEqual(self.req("/api/creation/start", settings)[0], 400)
             self.assertEqual(desktop.call_count, 2)  # probe, one desktop launch only
 

@@ -9,17 +9,20 @@ from pathlib import Path
 
 from PIL import Image
 
-from backend.comic_publication import MANIFEST, POLICY, plain_path, published_files
+from backend.cloud_db_sync import CLOUD_BASE_URL, _read_bridge_token
+from backend.comic_publication import (
+    ACTIVE_EDITION, MANIFEST, POLICY, active_edition, edition_names, load_json, plain_path, published_files, verify_edition,
+)
 from backend.config import COMICS_DIR
 
-CLOUD_BASE = "https://scientificexploration.art/comic"
-BRIDGE_CFG = Path(r"D:\RuanJian\NovelRemoteHub\.bridge-config.json")
+CLOUD_BASE = f"{CLOUD_BASE_URL}/comic"
 
 
 def get_bridge_token() -> str:
-    if BRIDGE_CFG.exists():
-        return json.loads(BRIDGE_CFG.read_text(encoding="utf-8")).get("token", "").strip()
-    raise RuntimeError(f"未找到桥接令牌文件：{BRIDGE_CFG}")
+    token = _read_bridge_token()
+    if not token:
+        raise RuntimeError("未找到漫画云端同步令牌")
+    return token
 
 
 def to_webp_bytes(src_png: Path, max_width: int = 1080, quality: int = 85) -> bytes:
@@ -54,7 +57,7 @@ def upload_rel_file(rel_path: str, raw: bytes, token: str) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _sync_plan(series_id: str) -> list[tuple[Path, bool, str]]:
+def _sync_plan(series_id: str, *, editions_only=False) -> list[tuple[Path, bool, str]]:
     if not re.fullmatch(r"[\w-]+", series_id):
         raise ValueError("无效的漫画剧集 ID")
     sdir = plain_path(COMICS_DIR / series_id)
@@ -76,6 +79,26 @@ def _sync_plan(series_id: str) -> list[tuple[Path, bool, str]]:
         vol_dir = plain_path(sdir / vname)
         if not vol_dir.is_dir():
             continue
+        expected_pages = int(volume.get("planned_pages", 22))
+        pointer = plain_path(vol_dir / ACTIVE_EDITION)
+        if pointer.is_file():
+            pointer_bytes = pointer.read_bytes()
+            name, _ = edition_names(json.loads(pointer_bytes.decode("utf-8-sig")))
+            active = active_edition(vol_dir, expected_pages)
+            if not active or active[0].name != name:
+                raise ValueError(f"{vname} 的当前动态版本不完整，已停止同步")
+            edition = active[0]
+            verify_edition(edition, expected_pages)
+            seal_path = plain_path(edition / MANIFEST)
+            seal_bytes = seal_path.read_bytes()
+            seal = json.loads(seal_bytes.decode("utf-8-sig"))
+            for fname, digest in (seal["metadata"] | seal["files"] | seal["assets"]).items():
+                plan.append((plain_path(edition / fname), False, digest))
+            plan.append((seal_path, False, hashlib.sha256(seal_bytes).hexdigest()))
+            plan.append((pointer, False, hashlib.sha256(pointer_bytes).hexdigest()))
+            continue
+        if editions_only:
+            continue
         policy = plain_path(vol_dir / POLICY)
         manifest = plain_path(vol_dir / MANIFEST)
         if manifest.exists() and not policy.is_file():
@@ -89,7 +112,7 @@ def _sync_plan(series_id: str) -> list[tuple[Path, bool, str]]:
                 continue  # no publication: no images, script, or story
             sealed = manifest.read_bytes()
             seal = json.loads(sealed.decode("utf-8-sig"))
-            approved = published_files(vol_dir, int(volume.get("planned_pages", 22)))
+            approved = published_files(vol_dir, expected_pages)
             if not approved:
                 raise ValueError(f"{vname} 与规划页数或发布清单不匹配，已停止同步")
             for name in ("story.md", "script.json"):
@@ -106,8 +129,8 @@ def _sync_plan(series_id: str) -> list[tuple[Path, bool, str]]:
     return plan
 
 
-def sync_series_to_cloud(series_id: str = "changan_fox") -> None:
-    plan = _sync_plan(series_id)
+def sync_series_to_cloud(series_id: str = "changan_fox", *, editions_only=False) -> None:
+    plan = _sync_plan(series_id, editions_only=editions_only)
     token = get_bridge_token()
     total_kb = 0
     # Memory stays bounded to one file even when the library grows to many volumes.
@@ -122,6 +145,12 @@ def sync_series_to_cloud(series_id: str = "changan_fox") -> None:
         total_kb += len(raw) // 1024
         print(f"UPLOADED {rel} ({len(raw) // 1024} KB)")
     print(f"SYNC_COMPLETE files={len(plan)} total_kb={total_kb}")
+
+
+def sync_dynamic_editions_to_cloud() -> None:
+    for path in sorted(COMICS_DIR.iterdir()):
+        if path.is_dir() and not path.name.startswith(".") and any(path.glob(f"*/{ACTIVE_EDITION}")):
+            sync_series_to_cloud(path.name, editions_only=True)
 
 
 if __name__ == "__main__":

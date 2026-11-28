@@ -5,9 +5,12 @@ import json
 import re
 import sqlite3
 import subprocess
+import threading
 import time
+from binascii import Error as Base64Error
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -17,7 +20,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend import comic_agent
-from backend.comic_publication import IMAGE_FILE, plain_path
+from backend.comic_publication import (
+    ACTIVE_EDITION, EDITION_DIR, IMAGE_FILE, MANIFEST, POLICY, edition_asset_is_public, edition_names,
+    file_digest, load_json, plain_path, verify_edition, write_json,
+)
+from backend.comic_timeline import ASSET_FILE, MAX_ASSET_BYTES, validate_asset
 from backend.codex_creation import (
     cancel_draft, get_creation_state, get_review_bundle, get_review_draft,
     publish_reviewed_volume, reopen_draft, start_volume_creation,
@@ -211,6 +218,13 @@ async def cloud_shared_auth_middleware(request: Request, call_next):
         request.state.username = username
         request.state.role = "admin" if username == "admin" else "reader"
 
+    if path.startswith("/comics/"):
+        parts = path.split("/")[2:]
+        if len(parts) >= 3 and EDITION_DIR.fullmatch(parts[2]):
+            if (len(parts) != 4 or not all(re.fullmatch(r"[\w-]+", part) for part in parts[:2])
+                    or not edition_asset_is_public(COMICS_DIR / parts[0] / parts[1], parts[2], parts[3])):
+                return JSONResponse(status_code=404, content={"detail": "动态素材尚未发布"})
+
     try:
         return await call_next(request)
     except sqlite3.Error:
@@ -248,6 +262,7 @@ class MotionUpdateReq(BaseModel):
 class CreateVolumeReq(BaseModel):
     series_id: str = "changan_fox"
     volume_number: int = Field(gt=0, le=2**63 - 1)
+    remake: bool = False
 
 
 class DraftTaskReq(BaseModel):
@@ -276,8 +291,81 @@ class ThreadUpdateReq(BaseModel):
 
 
 class SyncUploadFileReq(BaseModel):
-    rel_path: str
-    content_b64: str
+    rel_path: str = Field(max_length=320)
+    content_b64: str = Field(max_length=48 * 1024 * 1024)
+
+
+_SYNC_UPLOAD_LOCK = threading.Lock()
+
+
+def _sync_destination(rel_path: str) -> tuple[Path, str]:
+    parts = rel_path.replace("\\", "/").split("/")
+    if not 2 <= len(parts) <= 4 or not re.fullmatch(r"[\w-]+", parts[0]):
+        raise ValueError("非法同步路径")
+    name = parts[-1]
+    if len(parts) == 2:
+        legal = name in {"master_outline.json", "cover.png", "cover.webp"}
+    elif not re.fullmatch(r"[\w-]+", parts[1]):
+        legal = False
+    elif len(parts) == 3:
+        legal = bool(IMAGE_FILE.fullmatch(name) or name in {POLICY, MANIFEST, ACTIVE_EDITION, "status.json",
+                                                           "story.md", "script.json"})
+    else:
+        legal = bool(EDITION_DIR.fullmatch(parts[2]) and (IMAGE_FILE.fullmatch(name) or ASSET_FILE.fullmatch(name)
+                                                        or name in {MANIFEST, "story.md", "script.json"}))
+    if not legal:
+        raise ValueError("非法同步文件名")
+    return assert_in_creation_workspace(plain_path(COMICS_DIR.joinpath(*parts))), "/".join(parts)
+
+
+def _accept_sync_file(target: Path, raw: bytes) -> bool:
+    """Return whether the public library index should be refreshed."""
+    edition = bool(EDITION_DIR.fullmatch(target.parent.name))
+    if target.name == ACTIVE_EDITION:
+        data = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("动态卷指针必须为 JSON 对象")
+        name, supplied_previous = edition_names(data)
+        outline = load_json(target.parent.parent / "master_outline.json")
+        meta = next((v for v in outline["volumes"] if (v.get("vol_dir") or f"vol_{int(v['volume']):02d}") ==
+                     target.parent.name), None)
+        if not meta:
+            raise ValueError("动态卷没有对应的大纲")
+        expected = int(meta.get("planned_pages", 22))
+        verify_edition(target.parent / name, expected)
+        if target.is_file():
+            current, previous = edition_names(load_json(target))
+            if current != name:
+                previous = current
+        else:
+            previous = supplied_previous if supplied_previous and (target.parent / supplied_previous / MANIFEST).is_file() else None
+        write_json(target, {"version": 1, "edition": name, "previous": previous})
+        return True
+
+    if edition and (target.parent / MANIFEST).is_file():
+        if not target.is_file() or file_digest(target) != hashlib.sha256(raw).hexdigest():
+            raise ValueError("已封存动态版本不可覆盖")
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if ASSET_FILE.fullmatch(target.name) and len(raw) > MAX_ASSET_BYTES:
+        raise ValueError("动态素材超过上传大小限制")
+    with NamedTemporaryFile(dir=target.parent, prefix=".upload-", suffix=target.suffix, delete=False) as out:
+        temp = Path(out.name)
+        out.write(raw)
+    try:
+        if ASSET_FILE.fullmatch(target.name):
+            validate_asset(temp)
+        temp.replace(target)
+        if edition and target.name == MANIFEST:
+            try:
+                manifest = load_json(target)
+                verify_edition(target.parent, len(manifest["files"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                target.unlink(missing_ok=True)
+                raise
+    finally:
+        temp.unlink(missing_ok=True)
+    return not edition
 
 
 @app.get("/api/health")
@@ -317,6 +405,12 @@ def api_sync_db_push(payload: dict[str, Any], request: Request) -> dict[str, Any
 @app.post("/api/sync/db-now")
 def api_sync_db_now(request: Request) -> dict[str, Any]:
     require_admin(request)
+    if not IS_CLOUD and is_local_db_healthy():
+        from backend.comic_sync_bridge import sync_dynamic_editions_to_cloud
+        try:
+            sync_dynamic_editions_to_cloud()
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"ok": False, "error": f"漫画版本尚未同步：{exc}"}
     tok = request.headers.get("X-Novel-Token", "").strip() or request.cookies.get("novel_token", "").strip()
     return sync_with_cloud(tok or None)
 
@@ -372,17 +466,17 @@ def api_sync_upload_file(req: SyncUploadFileReq, request: Request) -> dict[str, 
         if not auth_token or not hmac.compare_digest(req_token.encode(), auth_token.encode()):
             raise HTTPException(status_code=401, detail="同步桥接令牌无效")
 
-    clean_rel = req.rel_path.replace("\\", "/").lstrip("/")
-    if ".." in clean_rel.split("/"):
-        raise HTTPException(status_code=400, detail="非法相对路径")
-    target = assert_in_creation_workspace(COMICS_DIR / clean_rel)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    raw_bytes = base64.b64decode(req.content_b64.encode("ascii"))
-    tmp_file = target.with_suffix(target.suffix + ".tmp")
-    tmp_file.write_bytes(raw_bytes)
-    tmp_file.replace(target)
-    if clean_rel.endswith((".json", ".md", ".webp", ".png")):
-        sync_workspace_comics()
+    try:
+        target, clean_rel = _sync_destination(req.rel_path)
+        raw_bytes = base64.b64decode(req.content_b64, validate=True)
+    except (ValueError, Base64Error, PermissionError) as exc:
+        raise HTTPException(status_code=400, detail="同步路径或编码无效") from exc
+    try:
+        with _SYNC_UPLOAD_LOCK:
+            if _accept_sync_file(target, raw_bytes):
+                sync_workspace_comics()
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "rel_path": clean_rel, "bytes": len(raw_bytes)}
 
 
@@ -550,7 +644,7 @@ def api_creation_models(request: Request) -> dict[str, Any]:
 def api_creation_start(req: CreateVolumeReq, request: Request) -> dict[str, Any]:
     _local_creation(request)
     try:
-        return start_volume_creation(req.series_id, req.volume_number)
+        return start_volume_creation(req.series_id, req.volume_number, remake=req.remake)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -591,7 +685,7 @@ def api_creation_draft(series_id: str, volume: int, request: Request) -> dict[st
 @app.get("/api/creation/draft/{series_id}/{volume}/{name}")
 def api_creation_draft_image(series_id: str, volume: int, name: str, request: Request) -> Response:
     _local_creation(request)
-    if name == "cover.png" or IMAGE_FILE.fullmatch(name):
+    if name == "cover.png" or IMAGE_FILE.fullmatch(name) or ASSET_FILE.fullmatch(name):
         try:
             path = plain_path(get_review_draft(series_id, volume) / name)
             if path.is_file():

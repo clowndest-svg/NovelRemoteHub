@@ -9,6 +9,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+from backend.comic_publication import EDITION_DIR
 from backend.config import DB_PATH, IS_CLOUD, NOVEL_DATA_DIR
 from backend.db import _DB_LOCK, _ensure_default_admin, get_conn, init_db
 from backend.redis_mgr import redis_mgr
@@ -58,6 +59,19 @@ def is_local_db_healthy() -> bool:
         return False
 
 
+def _volume_key(row):
+    return row["series_id"], int(row["volume_number"])
+
+
+def _versioned_volumes(pages):
+    result = set()
+    for page in pages:
+        parts = str(page.get("image_rel_path") or "").rsplit("/", 2)
+        if len(parts) == 3 and EDITION_DIR.fullmatch(parts[1]):
+            result.add(_volume_key(page))
+    return result
+
+
 def export_db_snapshot() -> dict[str, Any]:
     """Export relational unified_hub.db tables as JSON snapshot."""
     tables = [
@@ -86,6 +100,9 @@ def export_db_snapshot() -> dict[str, Any]:
                     data[tbl] = [dict(r) for r in rows]
                 except Exception:
                     data[tbl] = []
+            editions = _versioned_volumes(data["pages"])
+            for table in ("volumes", "pages"):
+                data[table] = [row for row in data[table] if _volume_key(row) not in editions]
             return {"ok": True, "exported_at": time.time(), "tables": data}
         finally:
             conn.close()
@@ -288,9 +305,14 @@ def merge_db_snapshot(snapshot: dict[str, Any]) -> dict[str, int]:
             merged["series"] = len(tables.get("series", []))
 
             # 6. Volumes & Pages
+            # A dynamic edition is indexed only after its files and pointer
+            # activate. A DB-only sync must neither advertise nor overwrite it.
+            edition_rows = conn.execute("SELECT series_id,volume_number,image_rel_path FROM pages "
+                                        "WHERE image_rel_path LIKE '%/rev_%/%'").fetchall()
+            editions = _versioned_volumes(tables.get("pages", [])) | _versioned_volumes(map(dict, edition_rows))
             existing_series = {r["series_id"] for r in conn.execute("SELECT series_id FROM series").fetchall()}
             for v in tables.get("volumes", []):
-                if v.get("series_id") in existing_series:
+                if v.get("series_id") in existing_series and _volume_key(v) not in editions:
                     conn.execute(
                         """
                         INSERT INTO volumes(series_id, volume_number, vol_dir, title, subtitle, summary, planned_pages, completed_pages, status, bgm_mood, updated_at)
@@ -315,7 +337,7 @@ def merge_db_snapshot(snapshot: dict[str, Any]) -> dict[str, int]:
                         ),
                     )
             for p in tables.get("pages", []):
-                if p.get("series_id") in existing_series:
+                if p.get("series_id") in existing_series and _volume_key(p) not in editions:
                     has_vol = conn.execute(
                         "SELECT 1 FROM volumes WHERE series_id=? AND volume_number=?",
                         (p["series_id"], int(p["volume_number"])),

@@ -52,10 +52,17 @@
             <p v-if="vol.summary">{{ vol.summary }}</p>
             <small>{{ volumeStatus(vol) }}<template v-if="vol.planned_pages">，计划 {{ vol.planned_pages }} 页</template></small>
           </div>
-          <button v-if="vol.completed_pages > 0" class="read-link" :aria-label="`阅读第 ${vol.volume_number} 卷`"
-            @click="emit('open-reader', { seriesId: selectedSeriesId, volumeNumber: vol.volume_number, pageNumber: 1 })">
-            阅读 <BookOpen :size="15" />
-          </button>
+          <div class="volume-actions">
+            <button v-if="vol.completed_pages > 0" class="read-link" :aria-label="`阅读第 ${vol.volume_number} 卷`"
+              @click="emit('open-reader', { seriesId: selectedSeriesId, volumeNumber: vol.volume_number, pageNumber: 1 })">
+              阅读 <BookOpen :size="15" />
+            </button>
+            <button v-if="canRemakeVolume(vol)" class="minor remake-btn"
+              :disabled="launching || !!stateError || state?.agent_busy"
+              :aria-label="`重制第 ${vol.volume_number} 卷`" @click="startRemake(vol)">
+              重制动态版
+            </button>
+          </div>
         </li>
       </ol>
       <p v-else-if="state" class="note">这部作品还没有分卷。</p>
@@ -97,9 +104,65 @@
           <p v-if="loadingDraft" class="note" role="status">正在读取候选目录…</p>
           <template v-else-if="files.length">
             <p class="note">核对人物、分镜和对白位置。可先查看已有页，整卷通过检查后再发布。</p>
+            <p v-if="review?.kind === 'remake'" class="note">本次为重制候选；验收发布前，旧版仍保持可读。</p>
             <details v-if="review.story" class="script-note"><summary>本卷剧本</summary><p>{{ review.story }}</p></details>
             <figure class="proof-sheet" :aria-busy="loadingImage">
-              <img v-if="imageUrl" :key="imageUrl" :src="imageUrl" :alt="fileCaption" @load="imageDecoded = true" @error="imageFailed" />
+              <template v-if="imageUrl && currentTimeline">
+                <div class="preview-toolbar">
+                  <button type="button" class="minor preview-toggle" :aria-pressed="previewMode === 'motion'" @click="previewMode = 'motion'">动效预览</button>
+                  <button type="button" class="minor preview-toggle" :aria-pressed="previewMode === 'static'" @click="previewMode = 'static'">合成原图</button>
+                  <button
+                    v-if="currentTimeline.audio"
+                    type="button"
+                    class="minor preview-toggle"
+                    :aria-pressed="previewSoundOn"
+                    @click="previewSoundOn = !previewSoundOn"
+                  >
+                    <Volume2 v-if="previewSoundOn" :size="14" />
+                    <VolumeX v-else :size="14" />
+                    <span>{{ previewSoundOn ? '音效开' : '音效关' }}</span>
+                  </button>
+                  <button
+                    v-if="currentTimeline.interaction && previewInteractionDone"
+                    type="button"
+                    class="minor preview-toggle"
+                    @click="previewInteractionDone = false"
+                  >
+                    重置交互
+                  </button>
+                </div>
+                <MotionTimelineStage
+                  :page="previewPage"
+                  mode="preview"
+                  :progress="previewPercent / 100"
+                  :active="true"
+                  :show-bubbles="true"
+                  :sound-enabled="previewSoundOn"
+                  :interaction-completed="previewInteractionDone"
+                  :force-static="previewMode === 'static'"
+                  :fallback-src="imageUrl"
+                  :asset-urls="draftAssetUrls"
+                  :alt-text="fileCaption"
+                  @interaction-complete="previewInteractionDone = true"
+                  @composite-load="imageDecoded = true"
+                  @composite-error="imageFailed"
+                />
+                <div class="preview-scrubber">
+                  <label>时间轴进度：{{ previewPercent }}%
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      :value="previewPercent"
+                      aria-label="时间轴进度"
+                      @input="onPreviewSliderInput"
+                    />
+                  </label>
+                </div>
+                <p v-if="draftAssetFailed" class="note">部分分层资源读取失败，当前显示合成原图作为降级对照。</p>
+              </template>
+              <img v-else-if="imageUrl" :key="imageUrl" :src="imageUrl" :alt="fileCaption" @load="imageDecoded = true" @error="imageFailed" />
               <p v-else-if="loadingImage" role="status">正在读取原图…</p>
               <figcaption>{{ fileCaption }} <span>{{ checked.includes(currentFile) ? '已核对' : '待核对' }}</span></figcaption>
             </figure>
@@ -132,9 +195,11 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
-import { BookOpen, Plus, X } from 'lucide-vue-next';
+import { BookOpen, Plus, Volume2, VolumeX, X } from 'lucide-vue-next';
+import MotionTimelineStage from './MotionTimelineStage.vue';
 import ThemeChoice from './ThemeChoice.vue';
 import { requestDialog } from '../utils/dialogRequest';
+import { collectTimelineAssetFiles, parseMotionTimeline } from '../utils/motionTimeline.js';
 import { apiFetch, assetUrl, IS_CLOUD_WEB } from '../utils/urlBase';
 
 const props = defineProps({ seriesList: { type: Array, default: () => [] } });
@@ -160,11 +225,15 @@ const visibleVolumes = computed(() => volumes.value.slice((page.value - 1) * 12,
 watch(pageCount, n => { page.value = Math.min(page.value, Math.max(1, n)); });
 const taskHeading = computed(() => {
   const volume = dispatch.value?.volume_number;
-  if (volume) return `第 ${volume} 卷 · ${statusLabel(dispatch.value.status)}`;
+  if (volume) {
+    const prefix = dispatch.value?.kind === 'remake' ? '重制 ' : '';
+    return `${prefix}第 ${volume} 卷 · ${statusLabel(dispatch.value.status)}`;
+  }
   return targetVolume.value ? `待办：第 ${targetVolume.value.volume_number} 卷` : '本卷任务';
 });
 const dispatchBlocksStart = computed(() => !!dispatch.value && (!['completed', 'failed', 'paused', 'blocked', 'cancelled'].includes(dispatch.value.status) ||
   (dispatch.value.engine === 'codex_desktop' && dispatch.value.status === 'paused')));
+const canRemakeVolume = (vol) => desktopDispatch.value && vol?.status === 'completed' && !dispatchBlocksStart.value;
 const needsSubmission = computed(() => dispatch.value?.requires_user_submit === true || dispatch.value?.status === 'awaiting_user');
 const canReview = computed(() => !!dispatch.value?.volume_number && !['completed', 'cancelled'].includes(dispatch.value.status) &&
   (dispatch.value.draft_pages > 0 || dispatch.value.status === 'review_ready'));
@@ -179,8 +248,13 @@ function statusLabel(status) {
 }
 function volumeTitle(vol) { return (vol.title || '').replace(/^第[^：:]*卷[:：]\s*/, '') || `第 ${vol.volume_number} 卷`; }
 function volumeStatus(vol) {
+  if (vol.volume_number === dispatch.value?.volume_number) {
+    if (vol.status === 'completed' && dispatch.value?.kind === 'remake') {
+      return `旧版可读 · 重制${statusLabel(dispatch.value.status)}`;
+    }
+    if (vol.status !== 'completed') return statusLabel(dispatch.value.status);
+  }
   if (vol.status === 'completed') return '已完成';
-  if (vol.volume_number === dispatch.value?.volume_number) return statusLabel(dispatch.value.status);
   if (vol.status === 'in_progress') return '进行中';
   return vol.volume_number === targetVolume.value?.volume_number ? '待创作' : '待解锁';
 }
@@ -217,15 +291,22 @@ function selectSeries(id) {
   page.value = 1;
   fetchState();
 }
-async function startVolume() {
-  if (launching.value || !desktopDispatch.value || !targetVolume.value || dispatchBlocksStart.value || stateError.value || state.value.agent_busy) return;
-  const series_id = selectedSeriesId.value, volume_number = targetVolume.value.volume_number;
+async function dispatchStart(volume_number, remake = false) {
+  if (launching.value || !desktopDispatch.value || !volume_number || dispatchBlocksStart.value || stateError.value || state.value.agent_busy) return;
+  const series_id = selectedSeriesId.value;
   launching.value = true;
   errorMsg.value = '';
   try {
-    const data = await requestJson('/api/creation/start', jsonPost({ series_id, volume_number }));
+    const body = remake ? { series_id, volume_number, remake: true } : { series_id, volume_number };
+    const data = await requestJson('/api/creation/start', jsonPost(body));
     if (series_id !== selectedSeriesId.value) return;
-    startReceipt.value = { ...data, volume_number, status: data.dispatch_status || data.status, dispatch_message: data.message || data.dispatch_message };
+    startReceipt.value = {
+      ...data,
+      volume_number,
+      kind: data.kind || (remake ? 'remake' : 'new'),
+      status: data.dispatch_status || data.status,
+      dispatch_message: data.message || data.dispatch_message
+    };
     // A receipt describes handoff, not generated pages. The polled state owns progress.
     state.value = { ...state.value, dispatch: null };
     emit('refresh-series');
@@ -235,6 +316,13 @@ async function startVolume() {
     if (series_id === selectedSeriesId.value) await fetchState();
     launching.value = false;
   }
+}
+function startVolume() {
+  return dispatchStart(targetVolume.value?.volume_number, false);
+}
+function startRemake(vol) {
+  if (!canRemakeVolume(vol)) return;
+  return dispatchStart(vol.volume_number, true);
 }
 async function manageTask(action) {
   if (launching.value || (action === 'reopen' ? !canReopen.value : !canCancel.value)) return;
@@ -260,11 +348,22 @@ const dialogEl = ref(null), mode = ref(''), dialogError = ref('');
 const saving = ref(false), publishing = ref(false);
 const review = ref(null), files = ref([]), index = ref(0), checked = ref([]);
 const loadingDraft = ref(false), loadingImage = ref(false), imageUrl = ref(''), imageDecoded = ref(false);
+const previewMode = ref('motion'), previewPercent = ref(0), previewSoundOn = ref(false), previewInteractionDone = ref(false);
+const draftAssetUrls = ref(null), draftAssetFailed = ref(false);
 let dialogSeq = 0;
-const dialogTitle = computed(() => mode.value === 'review' ? `第 ${review.value?.volume} 卷校样` : '新建漫画');
+const dialogTitle = computed(() => {
+  if (mode.value !== 'review') return '新建漫画';
+  return review.value?.kind === 'remake' ? `第 ${review.value?.volume} 卷重制校样` : `第 ${review.value?.volume} 卷校样`;
+});
 const currentFile = computed(() => files.value[index.value] || '');
 const fileCaption = computed(() => currentFile.value === 'cover.png' ? '作品封面' : `候选原图 ${currentFile.value}`);
 const currentScript = computed(() => review.value?.pages?.find(p => p.image === currentFile.value));
+const currentTimeline = computed(() => parseMotionTimeline(currentScript.value?.motion_config));
+const previewPage = computed(() => currentScript.value ? { ...currentScript.value, page_number: currentScript.value.page_number ?? index.value + 1 } : null);
+function onPreviewSliderInput(event) {
+  const num = Number(event?.target?.value ?? 0);
+  previewPercent.value = Number.isFinite(num) ? Math.min(100, Math.max(0, num)) : 0;
+}
 const draftChanged = computed(() => !!review.value && (review.value.seriesId !== selectedSeriesId.value ||
   !dispatch.value || dispatch.value.volume_number !== review.value.volume || ['completed', 'cancelled'].includes(dispatch.value.status) ||
   review.value.taskId !== dispatch.value.task_id || review.value.count !== dispatch.value.draft_pages ||
@@ -279,6 +378,12 @@ function resetDialog() {
   review.value = null;
   files.value = checked.value = [];
   index.value = 0;
+  previewMode.value = 'motion';
+  previewPercent.value = 0;
+  previewSoundOn.value = false;
+  previewInteractionDone.value = false;
+  draftAssetUrls.value = null;
+  draftAssetFailed.value = false;
 }
 function closeDialog() { if (!saving.value && !publishing.value) resetDialog(); }
 async function showDialog(name) {
@@ -289,7 +394,13 @@ async function showDialog(name) {
 async function openReview() {
   if (!canReview.value || publishing.value) return;
   const seq = ++dialogSeq;
-  const r = { seriesId: selectedSeriesId.value, volume: dispatch.value.volume_number, count: dispatch.value.draft_pages, taskId: dispatch.value.task_id };
+  const r = {
+    seriesId: selectedSeriesId.value,
+    volume: dispatch.value.volume_number,
+    count: dispatch.value.draft_pages,
+    taskId: dispatch.value.task_id,
+    kind: dispatch.value.kind || 'new'
+  };
   review.value = r;
   files.value = checked.value = [];
   index.value = 0;
@@ -300,7 +411,7 @@ async function openReview() {
     const data = await requestJson(draftBase(r));
     if (seq !== dialogSeq) return;
     if (r.taskId && r.taskId !== data.task_id) throw new Error('当前任务已更换，请刷新任务状态后再查看。');
-    review.value = { ...r, story: data.story || '', pages: data.pages || [], token: data.review_token || '' };
+    review.value = { ...r, kind: data.kind || r.kind, story: data.story || '', pages: data.pages || [], token: data.review_token || '' };
     files.value = [...new Set([...(data.cover ? [data.cover] : []), ...(data.files || [])])];
     if (data.review_token && dispatch.value?.status !== 'review_ready') await fetchState();
   } catch (err) { if (seq === dialogSeq) dialogError.value = `未能读取候选目录：${err.message}`; }
@@ -311,19 +422,60 @@ async function openReview() {
 watch([review, currentFile], async ([r, file], _, cleanup) => {
   imageDecoded.value = false;
   imageUrl.value = '';
+  previewMode.value = 'motion';
+  previewPercent.value = 0;
+  previewSoundOn.value = false;
+  previewInteractionDone.value = false;
+  draftAssetFailed.value = false;
+  const tl = currentTimeline.value;
+  draftAssetUrls.value = tl ? {} : null;
   loadingImage.value = !!(r && file);
   if (!r || !file) return;
   dialogError.value = '';
   const abort = new AbortController();
-  let url = '';
-  cleanup(() => { abort.abort(); if (url) URL.revokeObjectURL(url); });
+  const urls = [];
+  cleanup(() => {
+    abort.abort();
+    for (const url of urls) URL.revokeObjectURL(url);
+  });
   try {
     const res = await apiFetch(`${draftBase(r)}/${encodeURIComponent(file)}`, { signal: abort.signal, cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
-    if (!abort.signal.aborted) imageUrl.value = url = URL.createObjectURL(blob);
-  } catch (err) { if (!abort.signal.aborted) dialogError.value = `未能读取原图：${err.message}`; }
-  finally { if (!abort.signal.aborted) loadingImage.value = false; }
+    if (abort.signal.aborted) return;
+    const compositeObjUrl = URL.createObjectURL(blob);
+    urls.push(compositeObjUrl);
+    imageUrl.value = compositeObjUrl;
+    loadingImage.value = false;
+
+    if (tl) {
+      const { images, audio } = collectTimelineAssetFiles(tl);
+      const assetNames = audio ? [...images, audio] : images;
+      const assetMap = {};
+      await Promise.all(assetNames.map(async (name) => {
+        try {
+          const assetRes = await apiFetch(`${draftBase(r)}/${encodeURIComponent(name)}`, { signal: abort.signal, cache: 'no-store' });
+          if (!assetRes.ok) throw new Error(`HTTP ${assetRes.status}`);
+          const assetBlob = await assetRes.blob();
+          if (abort.signal.aborted) return;
+          const objUrl = URL.createObjectURL(assetBlob);
+          urls.push(objUrl);
+          assetMap[name] = objUrl;
+        } catch {
+          if (!abort.signal.aborted) {
+            assetMap[name] = '';
+            if (images.includes(name)) draftAssetFailed.value = true;
+          }
+        }
+      }));
+      if (!abort.signal.aborted) draftAssetUrls.value = assetMap;
+    }
+  } catch (err) {
+    if (!abort.signal.aborted) {
+      dialogError.value = `未能读取原图：${err.message}`;
+      loadingImage.value = false;
+    }
+  }
 });
 function imageFailed() { imageDecoded.value = false; dialogError.value = '原图无法显示，请重新载入本卷。'; }
 function checkPage() {
@@ -437,7 +589,15 @@ button:disabled { opacity: .55; cursor: default; }
 .volume-copy h4 { font-size: 17px; }
 .volume-copy p { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .volume-copy small { font-size: 12px; }
+.volume-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .read-link { color: var(--gold-bright); }
+.remake-btn { font-size: 13px; }
+.preview-toolbar { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 10px 8px; justify-content: center; }
+.preview-toggle { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+.preview-toggle[aria-pressed="true"] { border-color: var(--dialog-accent); color: var(--gold-bright); }
+.preview-scrubber { padding: 10px 12px 4px; text-align: left; }
+.preview-scrubber label { display: grid; gap: 6px; font-size: 13px; color: var(--dialog-muted); }
+.preview-scrubber input[type="range"] { width: 100%; accent-color: var(--gold); }
 .index-nav { justify-content: center; padding: 10px 0 0; font-size: 14px; }
 .manage summary { cursor: pointer; color: var(--dialog-muted); font-size: 14px; padding: 12px 0; min-height: 44px; }
 .danger, .warning { color: #ffc7b3; }

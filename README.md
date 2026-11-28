@@ -2,7 +2,7 @@
 
 漫画、小说和个人书架的 Vue 3 + FastAPI 应用，支持 Windows WebView2 桌面版与 Linux 网页版。界面与数据修复见 [本轮优化说明](docs/reader-library-release.md)。
 
-漫画创作在 Windows 版「创作工坊」交给官方 Codex 桌面端。程序打开本卷的专属候选目录并预填指令，需在 Codex 里点发送，生成后回唐漫阁逐页审核。无需浏览器操作 GPT；手机阅读网页随服务器部署更新，不需要重新签 APK。
+漫画创作在 Windows 版「创作工坊」交给官方 Codex 桌面端。程序打开同一 `JuQingChuangZuo` 工作区并预填本卷候选路径。作者在 Codex 中发送任务后创作，在唐漫阁逐页审核静态画页和滚动分镜。已发布卷可建立独立重制稿。手机阅读网页随服务器部署更新。详见[动态漫画实现方案与验收](docs/dynamic-comic.md)。
 
 ## 本地构建与测试
 

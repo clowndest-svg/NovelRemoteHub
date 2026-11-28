@@ -79,8 +79,17 @@
         </button>
 
         <div class="cinema-center">
+          <MotionTimelineStage
+            v-if="currentPage && currentPageIsTimeline"
+            :page="currentPage"
+            mode="cinema"
+            :active="true"
+            :force-static="true"
+            :show-bubbles="showBubbles"
+            :sound-enabled="false"
+          />
           <DynamicMangaFrame
-            v-if="currentPage"
+            v-else-if="currentPage"
             :page="currentPage"
             mode="cinema"
             :active="true"
@@ -97,9 +106,37 @@
       </div>
 
       <!-- Mode B: Webtoon Vertical Scroll -->
-      <div v-else ref="webtoonContainer" class="webtoon-scroll-wrap" role="region" aria-label="条漫长卷" tabindex="0" @scroll.passive="onWebtoonScroll">
-        <div v-for="(p, idx) in pages" :key="p.page_number" class="webtoon-item">
+      <div
+        v-else
+        ref="webtoonContainer"
+        class="webtoon-scroll-wrap"
+        :class="{ 'is-timeline-scroll': volumeIsTimeline && !prefersReducedMotion }"
+        role="region"
+        aria-label="条漫长卷"
+        tabindex="0"
+        @scroll.passive="onWebtoonScroll"
+      >
+        <div
+          v-for="(p, idx) in pages"
+          :key="p.page_number"
+          class="webtoon-item"
+          :class="{ 'is-timeline-item': isMotionTimeline(p.motion_config) }"
+          :style="isMotionTimeline(p.motion_config) ? timelineItemStyle(p) : null"
+        >
+          <div v-if="isMotionTimeline(p.motion_config)" class="timeline-sticky-slot">
+            <MotionTimelineStage
+              :page="p"
+              mode="webtoon"
+              :progress="sceneProgress[p.page_number] ?? 0"
+              :active="Math.abs(idx - currentPageIdx) <= 1"
+              :show-bubbles="showBubbles"
+              :sound-enabled="soundOn && idx === currentPageIdx"
+              :interaction-completed="isInteractionDone(p)"
+              @interaction-complete="markInteractionDone(p)"
+            />
+          </div>
           <DynamicMangaFrame
+            v-else
             :page="p"
             mode="webtoon"
             :active="Math.abs(idx - currentPageIdx) <= 2"
@@ -117,40 +154,48 @@
           <SlidersHorizontal :size="15" />
           <span class="font-serif-tang">动效与画面调节</span>
         </div>
-        <p class="drawer-sub">
-          第 {{ currentPage.page_number }} 幕 · 保持整图完整无裁切，已标定 {{ (draftMotion.effect_zones || []).length }} 处局部光焰/雾气坐标。
-        </p>
-
-        <div class="panel-group">
-          <div class="group-title">基础与镜头</div>
-          <label class="field-label">镜头稳帧模式</label>
-          <ThemeChoice v-model="draftMotion.camera" label="镜头运动" :options="[{value:'still', label:'静止稳帧（推荐 · 零抖动不裁切）'}, {value:'slow_zoom_in', label:'极缓推近 (Slow Zoom)'}, {value:'gentle_sway', label:'微风轻拂 (Gentle Sway)'}]" />
-
-          <label class="field-label">连播速度：{{ speedMultiplier }}x</label>
-          <input v-model.number="speedMultiplier" type="range" min="0.5" max="2.0" step="0.25" class="gold-range" />
+        <div v-if="currentPageIsTimeline" class="panel-group">
+          <div class="group-title">时间轴动效（只读）</div>
+          <p class="drawer-sub">
+            第 {{ currentPage.page_number }} 幕使用分层时间轴配置，已保存分镜只读。如需调整，请在「AI创作工坊」对该卷发起重制。
+          </p>
         </div>
+        <template v-else>
+          <p class="drawer-sub">
+            第 {{ currentPage.page_number }} 幕 · 保持整图完整无裁切，已标定 {{ (draftMotion.effect_zones || []).length }} 处局部光焰/雾气坐标。
+          </p>
 
-        <div class="panel-group">
-          <div class="group-title">粒子与天气</div>
-          <label class="field-label">氛围粒子类型</label>
-          <ThemeChoice v-model="draftMotion.particle_type" label="粒子效果" :options="[{value:'snow', label:'漫天飞雪 (Snow)'}, {value:'fireflies_warm', label:'暖光微尘 (Warm Fireflies)'}, {value:'fox_spirit', label:'狐灵妖火 (Fox Spirit)'}, {value:'embers', label:'火星升腾 (Embers)'}, {value:'petals', label:'落花飘掠 (Petals)'}, {value:'dust_gold', label:'晨光金辉 (Gold Dust)'}, {value:'rain', label:'暴雨斜丝 (Storm Rain)'}]" />
+          <div class="panel-group">
+            <div class="group-title">基础与镜头</div>
+            <label class="field-label">镜头稳帧模式</label>
+            <ThemeChoice v-model="draftMotion.camera" label="镜头运动" :options="[{value:'still', label:'静止稳帧（推荐 · 零抖动不裁切）'}, {value:'slow_zoom_in', label:'极缓推近 (Slow Zoom)'}, {value:'gentle_sway', label:'微风轻拂 (Gentle Sway)'}]" />
 
-          <label class="field-label">粒子密度：{{ draftMotion.particle_density }}</label>
-          <input v-model.number="draftMotion.particle_density" type="range" min="8" max="80" class="gold-range" />
-        </div>
+            <label class="field-label">连播速度：{{ speedMultiplier }}x</label>
+            <input v-model.number="speedMultiplier" type="range" min="0.5" max="2.0" step="0.25" class="gold-range" />
+          </div>
 
-        <div class="panel-group">
-          <div class="group-title">光影与氛围</div>
-          <label class="field-label">局部光影滤镜</label>
-          <ThemeChoice v-model="draftMotion.light_effect" label="光效" :options="[{value:'lantern_flicker', label:'暖黄油灯摇曳'}, {value:'hearth_glow', label:'灶火温暖呼吸'}, {value:'crimson_well_pulse', label:'老井灵髓赤光'}, {value:'torch_pulse', label:'雪夜火把跳动'}, {value:'rune_flash', label:'古篆金纹闪现'}, {value:'blue_fox_fire', label:'幽蓝狐火闪烁'}, {value:'moonlight_halo', label:'清冷月华光晕'}, {value:'sunbeam_shimmer', label:'晨光穿透柔辉'}, {value:'firecracker_flash', label:'爆竹雷光骤闪'}]" />
+          <div class="panel-group">
+            <div class="group-title">粒子与天气</div>
+            <label class="field-label">氛围粒子类型</label>
+            <ThemeChoice v-model="draftMotion.particle_type" label="粒子效果" :options="[{value:'snow', label:'漫天飞雪 (Snow)'}, {value:'fireflies_warm', label:'暖光微尘 (Warm Fireflies)'}, {value:'fox_spirit', label:'狐灵妖火 (Fox Spirit)'}, {value:'embers', label:'火星升腾 (Embers)'}, {value:'petals', label:'落花飘掠 (Petals)'}, {value:'dust_gold', label:'晨光金辉 (Gold Dust)'}, {value:'rain', label:'暴雨斜丝 (Storm Rain)'}]" />
 
-          <label class="field-label">古风环境音效</label>
-          <ThemeChoice v-model="draftMotion.ambient_sound" label="环境声音" :options="[{value:'winter_wind', label:'终南雪夜寒风'}, {value:'hearth_fire', label:'茅屋灶火微响'}, {value:'mystic_hum', label:'狐灵低鸣古韵'}, {value:'morning_birds', label:'山村晨风'}, {value:'evening_breeze', label:'黄昏微风'}]" />
-        </div>
+            <label class="field-label">粒子密度：{{ draftMotion.particle_density }}</label>
+            <input v-model.number="draftMotion.particle_density" type="range" min="8" max="80" class="gold-range" />
+          </div>
 
-        <button class="btn-save-motion" @click="saveMotionPreset">
-          {{ saveTip || '保存本幕动效至工作区' }}
-        </button>
+          <div class="panel-group">
+            <div class="group-title">光影与氛围</div>
+            <label class="field-label">局部光影滤镜</label>
+            <ThemeChoice v-model="draftMotion.light_effect" label="光效" :options="[{value:'lantern_flicker', label:'暖黄油灯摇曳'}, {value:'hearth_glow', label:'灶火温暖呼吸'}, {value:'crimson_well_pulse', label:'老井灵髓赤光'}, {value:'torch_pulse', label:'雪夜火把跳动'}, {value:'rune_flash', label:'古篆金纹闪现'}, {value:'blue_fox_fire', label:'幽蓝狐火闪烁'}, {value:'moonlight_halo', label:'清冷月华光晕'}, {value:'sunbeam_shimmer', label:'晨光穿透柔辉'}, {value:'firecracker_flash', label:'爆竹雷光骤闪'}]" />
+
+            <label class="field-label">古风环境音效</label>
+            <ThemeChoice v-model="draftMotion.ambient_sound" label="环境声音" :options="[{value:'winter_wind', label:'终南雪夜寒风'}, {value:'hearth_fire', label:'茅屋灶火微响'}, {value:'mystic_hum', label:'狐灵低鸣古韵'}, {value:'morning_birds', label:'山村晨风'}, {value:'evening_breeze', label:'黄昏微风'}]" />
+          </div>
+
+          <button class="btn-save-motion" @click="saveMotionPreset">
+            {{ saveTip || '保存本幕动效至工作区' }}
+          </button>
+        </template>
       </aside>
     </div>
 
@@ -212,6 +257,11 @@
         <Film v-else :size="17" />
         <span>{{ readMode === 'cinema' ? '切换条漫' : '切换电影' }}</span>
       </button>
+      <button class="mr-btn" :class="{ active: soundOn }" :aria-pressed="soundOn" @click="toggleSound">
+        <Volume2 v-if="soundOn" :size="17" />
+        <VolumeX v-else :size="17" />
+        <span>{{ soundOn ? '音效开' : '音效' }}</span>
+      </button>
       <button class="mr-btn" :class="{ active: showBubbles }" @click="showBubbles = !showBubbles">
         <MessageCircle :size="17" />
         <span>气泡</span>
@@ -240,7 +290,9 @@ import {
 } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { canUseComicShortcut, comicPosition, createComicProgressQueue, createComicVolumeLoader, visibleComicIndex } from "../utils/comicReader.js";
+import { computeRunwayProgress, isMotionTimeline, parseMotionTimeline, sampleWindowIndices, volumeHasMotionTimeline } from "../utils/motionTimeline.js";
 import DynamicMangaFrame from "./DynamicMangaFrame.vue";
+import MotionTimelineStage from "./MotionTimelineStage.vue";
 import { soundEngine } from "../utils/soundEngine";
 import { apiFetch, assetUrl } from "../utils/urlBase";
 
@@ -269,6 +321,7 @@ const stateMessage = computed(() => {
 });
 const currentPageIdx = ref(0);
 const readMode = ref("cinema");
+const userChosenReadMode = ref(false);
 const autoPlay = ref(false);
 const speedMultiplier = ref(1.0);
 const soundOn = ref(false);
@@ -279,6 +332,16 @@ const isImmersive = ref(false);
 const animTick = ref(0);
 const saveTip = ref("");
 const webtoonContainer = ref(null);
+const sceneProgress = reactive({});
+const completedInteractions = reactive(new Set());
+
+const reducedQuery = typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(prefers-reduced-motion: reduce)")
+  : null;
+const prefersReducedMotion = ref(Boolean(reducedQuery?.matches));
+function onReducedMotionChange(event) {
+  prefersReducedMotion.value = Boolean(event?.matches);
+}
 
 let autoTimer = null;
 let scrollFrame = 0;
@@ -286,6 +349,13 @@ let leaving = false;
 let alive = true;
 let motionController = null;
 let tipTimer = null;
+
+function clearTimelineRuntime() {
+  for (const key of Object.keys(sceneProgress)) {
+    delete sceneProgress[key];
+  }
+  completedInteractions.clear();
+}
 
 // apiFetch selects the session at dispatch time. Check before each dispatch AND after
 // each await, including cookie-only sessions and account changes in another tab.
@@ -312,6 +382,12 @@ function isCurrentSession() {
 }
 
 const volumeLoader = createComicVolumeLoader({ request: apiFetch, isCurrentSession, onState(state) {
+  if (state.status === 'loading' || state.status === 'ready') {
+    clearTimelineRuntime();
+  }
+  if (state.status === 'ready' && !userChosenReadMode.value) {
+    readMode.value = volumeHasMotionTimeline(state.pages) ? 'webtoon' : 'cinema';
+  }
   volume.value = state;
   currentPageIdx.value = state.index;
 } });
@@ -332,6 +408,28 @@ const draftMotion = reactive({
 });
 
 const currentPage = computed(() => pages.value[currentPageIdx.value] || null);
+const volumeIsTimeline = computed(() => volumeHasMotionTimeline(pages.value));
+const currentPageIsTimeline = computed(() => isMotionTimeline(currentPage.value?.motion_config));
+
+function timelineItemStyle(page) {
+  if (prefersReducedMotion.value) return {};
+  const parsed = parseMotionTimeline(page?.motion_config);
+  if (!parsed) return {};
+  return { height: `calc(100% + ${parsed.runway_vh}%)` };
+}
+
+function interactionKey(page) {
+  return `${volume.value.series_id || ''}:${volume.value.volume_number || ''}:${page?.page_number || ''}`;
+}
+
+function isInteractionDone(page) {
+  return completedInteractions.has(interactionKey(page));
+}
+
+function markInteractionDone(page) {
+  if (!page) return;
+  completedInteractions.add(interactionKey(page));
+}
 
 const linkedNovelTarget = computed(() => {
   const s = props.series;
@@ -363,6 +461,10 @@ watch(
   (val) => {
     saveTip.value = '';
     if (!val) return;
+    if (isMotionTimeline(val.motion_config)) {
+      soundEngine.stopAmbient();
+      return;
+    }
     Object.assign(draftMotion, {
       camera: "still",
       duration_ms: 6200,
@@ -385,7 +487,7 @@ watch(
 watch(
   draftMotion,
   (val) => {
-    if (currentPage.value) {
+    if (currentPage.value && !isMotionTimeline(currentPage.value.motion_config)) {
       currentPage.value.motion_config = { ...val };
     }
   },
@@ -445,7 +547,7 @@ async function retryProgress() {
 
 async function saveMotionPreset() {
   const page = currentPage.value;
-  if (!page || !isCurrentSession() || !props.isAdmin) return;
+  if (!page || isMotionTimeline(page.motion_config) || !isCurrentSession() || !props.isAdmin) return;
   motionController?.abort();
   const controller = new AbortController();
   motionController = controller;
@@ -504,8 +606,23 @@ function jumpToPage(idx) {
 
 function setReadMode(mode) {
   if (mode === readMode.value) return;
+  userChosenReadMode.value = true;
   if (readMode.value === 'webtoon') syncWebtoonPosition();
   readMode.value = mode;
+}
+
+function sampleNearbyTimelineProgress(container, centerIdx) {
+  if (!container) return;
+  const containerRect = container.getBoundingClientRect();
+  const items = container.children;
+  for (const idx of sampleWindowIndices(centerIdx, pages.value.length, 1)) {
+    const page = pages.value[idx];
+    const item = items[idx];
+    if (!page || !item || !isMotionTimeline(page.motion_config)) continue;
+    sceneProgress[page.page_number] = prefersReducedMotion.value
+      ? 0
+      : computeRunwayProgress(item.getBoundingClientRect(), containerRect);
+  }
 }
 
 function alignWebtoon(idx) {
@@ -516,7 +633,13 @@ function alignWebtoon(idx) {
   scrollFrame = 0;
   // An instant, container-local jump avoids saving every intermediate frame.
   const rect = item.getBoundingClientRect();
-  container.scrollTop += rect.top - container.getBoundingClientRect().top + (rect.height - container.clientHeight) / 2;
+  const containerTop = container.getBoundingClientRect().top;
+  if (isMotionTimeline(pages.value[idx]?.motion_config)) {
+    container.scrollTop += rect.top - containerTop;
+  } else {
+    container.scrollTop += rect.top - containerTop + (rect.height - container.clientHeight) / 2;
+  }
+  sampleNearbyTimelineProgress(container, idx);
 }
 
 function syncWebtoonPosition() {
@@ -525,10 +648,18 @@ function syncWebtoonPosition() {
   if (!webtoonContainer.value || readMode.value !== 'webtoon' || !isCurrentSession()) return;
   const idx = visibleComicIndex(webtoonContainer.value);
   if (pages.value[idx]) currentPageIdx.value = idx;
+  sampleNearbyTimelineProgress(webtoonContainer.value, idx >= 0 ? idx : currentPageIdx.value);
 }
 
 function onWebtoonScroll() {
   if (!scrollFrame) scrollFrame = requestAnimationFrame(syncWebtoonPosition);
+}
+
+function scrollWebtoonBy(fraction) {
+  const container = webtoonContainer.value;
+  if (!container) return;
+  container.scrollTop += Math.round((container.clientHeight || 600) * fraction);
+  syncWebtoonPosition();
 }
 
 function toggleAutoPlay() {
@@ -559,7 +690,11 @@ function stopAutoPlay() {
 
 function toggleSound() {
   soundOn.value = !soundOn.value;
-  soundEngine.setEnabled(soundOn.value, draftMotion.ambient_sound || "winter_wind");
+  if (currentPageIsTimeline.value) {
+    soundEngine.stopAmbient();
+  } else {
+    soundEngine.setEnabled(soundOn.value, draftMotion.ambient_sound || "winter_wind");
+  }
 }
 
 function toggleImmersive() {
@@ -582,13 +717,37 @@ function onKeyDown(e) {
     toggleImmersive();
     return;
   }
-  if (readMode.value !== 'cinema' || !currentPage.value) return;
-  if (e.key === 'ArrowRight' || e.key === ' ') {
-    e.preventDefault();
-    nextPage();
-  } else if (e.key === 'ArrowLeft') {
-    e.preventDefault();
-    prevPage();
+  if (!currentPage.value) return;
+  if (readMode.value === 'cinema') {
+    if (e.key === 'ArrowRight' || e.key === ' ') {
+      e.preventDefault();
+      nextPage();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      prevPage();
+    }
+    return;
+  }
+  if (readMode.value === 'webtoon') {
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      nextPage();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      prevPage();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      scrollWebtoonBy(0.22);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      scrollWebtoonBy(-0.22);
+    } else if (e.key === 'PageDown' || e.key === ' ') {
+      e.preventDefault();
+      scrollWebtoonBy(0.72);
+    } else if (e.key === 'PageUp') {
+      e.preventDefault();
+      scrollWebtoonBy(-0.72);
+    }
   }
 }
 
@@ -610,6 +769,7 @@ defineExpose({ handleBack, flushReadingProgress });
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('storage', isCurrentSession);
+  reducedQuery?.addEventListener?.('change', onReducedMotionChange);
 });
 
 onBeforeUnmount(() => {
@@ -624,6 +784,7 @@ onBeforeUnmount(() => {
   emit('toggle-fullscreen', false);
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('storage', isCurrentSession);
+  reducedQuery?.removeEventListener?.('change', onReducedMotionChange);
 });
 </script>
 
@@ -781,7 +942,28 @@ onBeforeUnmount(() => {
   scroll-behavior: auto;
   padding: 20px;
 }
+.webtoon-scroll-wrap.is-timeline-scroll {
+  padding: 0 16px;
+  container-type: size;
+}
 .webtoon-item { display: flow-root; }
+.webtoon-item.is-timeline-item {
+  display: block;
+  margin: 0 auto;
+}
+.timeline-sticky-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px 0;
+  box-sizing: border-box;
+}
+.is-timeline-scroll .timeline-sticky-slot {
+  position: sticky;
+  top: 0;
+  height: 100cqh;
+  container-type: size;
+}
 
 /* Right Glass Motion Studio Drawer */
 .motion-drawer {
@@ -1093,12 +1275,20 @@ onBeforeUnmount(() => {
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background: rgba(18, 14, 10, 0.96);
     border-top: 1px solid rgba(216, 177, 110, 0.25);
-    padding-inline: 8px;
+    padding-inline: 4px;
     flex-shrink: 0;
   }
+  .webtoon-scroll-wrap.is-timeline-scroll {
+    padding: 0 8px;
+  }
+  .timeline-sticky-slot {
+    padding: 6px 0;
+  }
   .mr-btn {
+    flex: 1 1 0;
     min-height: 44px;
-    min-width: 40px;
+    min-width: 0;
+    padding: 0 2px;
     justify-content: center;
     cursor: pointer;
     background: none;
@@ -1109,6 +1299,7 @@ onBeforeUnmount(() => {
     align-items: center;
     gap: 2px;
     font-size: 10.5px;
+    white-space: nowrap;
   }
   .mr-btn.active {
     color: #f7dda9;

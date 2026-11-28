@@ -11,11 +11,12 @@ from pathlib import Path
 
 from backend import comic_agent
 from backend.comic_publication import (
-    CODEX_RECEIPT, IMAGE_FILE, MANIFEST, POLICY, RECEIPT, inspect_draft, load_json,
-    plain_path, publish_draft, published_files, require_publication, write_json,
+    ACTIVE_EDITION, CODEX_RECEIPT, IMAGE_FILE, MANIFEST, POLICY, RECEIPT, active_edition, inspect_draft, load_json,
+    plain_path, publish_draft, publish_edition, published_files, require_publication, write_json,
 )
-from backend.config import COMICS_DIR, IS_CLOUD, TASKS_DIR, WORKSPACE_ROOT, assert_in_creation_workspace
-from backend.db import _DB_LOCK, get_conn, sync_workspace_comics
+from backend.comic_timeline import SCHEMA, timeline_assets
+from backend.config import COMICS_DIR, IS_CLOUD, NOVELS_DIR, TASKS_DIR, WORKSPACE_ROOT, assert_in_creation_workspace
+from backend.db import _DB_LOCK, _build_chapter_comic_map, get_conn, sync_workspace_comics
 from backend.redis_mgr import redis_mgr
 
 _LOCK = threading.RLock()
@@ -119,7 +120,8 @@ def _update(task, status, message):
 
 def _inspection_args(task):
     if _codex(task):
-        return {"task_id": task["task_id"], "require_cover": bool(task.get("require_cover"))}
+        return {"task_id": task["task_id"], "require_cover": bool(task.get("require_cover")),
+                "require_timeline": task.get("format") == SCHEMA}
     outline, _, _ = _vol_info(task)
     return {"thread_url": outline.get("chatgpt_thread_url") or "", "require_cover": bool(task.get("require_cover"))}
 
@@ -173,6 +175,7 @@ def get_creation_state(series_id="changan_fox"):
     if task.get("series_id") == series_id and task.get("draft_dir"):
         dispatch = {k: task.get(k) for k in ("status", "volume_number", "dispatch_message", "draft_dir")}
         dispatch.update(engine=task.get("engine", "legacy"), task_id=_key(task), has_draft=False, draft_pages=0,
+                        kind=task.get("kind", "new"),
                         requires_user_submit=_codex(task) and task.get("status") == "awaiting_user")
         if not _codex(task) and task.get("status") not in {"completed", "review_ready", "cancelled"}:
             dispatch.update(status="paused", dispatch_message="旧版创作不再跟踪。可用 Codex 创建全新的候选稿。")
@@ -192,26 +195,49 @@ def get_creation_state(series_id="changan_fox"):
             "latest_task": dict(latest) if latest else None, "cached_status": redis_mgr.get_json(f"tangmange:creation:{series_id}")}
 
 
-_INSTRUCTIONS = """# 本卷漫画候选稿
-只在当前候选工作区工作。阅读 brief.json 的本作设定、剧情、人物和卷概要，参考 references/ 内随任务提供的既有素材（如有），不要套用其他作品的角色或剧情。先定稿 story.md 和逐页 script.json，再在 Codex 桌面端使用实际图像生成功能逐页绘制、检查并保存原始图像，不得用脚本绘图、截图、占位图、复制旧页或转换格式代替。若当前 Codex 没有生图权限或无法取得原文件，请保留已生成内容并报告阻塞，不要编造记录。不需要打开网页或调用其他代理。
+_INSTRUCTIONS = """# 本卷动态漫画候选稿
+只在 JuQingChuangZuo 打开任务。把创作产物写在 brief.json 指定的 allowed_write_root 内。读本作设定及 references/ 随附的原著和画面资料；先分镜，按视觉连续性统一角色、服饰、道具与场景。
 
-每页独立、3:4 竖幅，至少 700×900，2–3 个连续分镜；保持人物、美术和道具连续，图内不绘对白或 UI。文件按 page_01.png 等顺序命名，保留实际 PNG/JPEG/WebP 扩展名。若 brief.json.require_cover 为 true，还需独立绘制竖版封面 cover.png。
+每页创作 3:4 竖幅合成画页（至少 700×900）作为阅读对照，按 page_01.png 等顺序命名，保留真实格式。画面中留出对白空间。需要封面时独立绘制 cover.png。每幕准备能独立运动的背景、角色及前景，根据需要给手臂、头部和道具额外画层。在滚动时间轴上指定角色动作、镜头与画框；挑关键叙事动作添加明确的点击或长按提示。不要用整张图的重复平移、旧图或占位图冒充原创动作。
 
-script.json 含 total_pages 和有序的 pages。每项包含整数 page、image 文件名、title、narration、dialogue 字符串、panels（2–3 个镜头描述字符串）、motion_config（默认 {"camera":"still"}）、bubbles（数组；有对白时写 text、speaker 与位置，无对白时为空）。对白只在软件中显示一次。剧本和分镜须与每张原图一致。
+script.json 包含 total_pages 和按序的 pages。每项含 page（整数）、image、title、narration、dialogue（字符串）、panels（2–3 个分镜描述字符串）、bubbles（每项有 text，按需添加 speaker 与位置）、motion_config。动态配置按 brief.json 中的 motion_example 书写。t 从 0 到 1 严格递增，每条轨道至少两个点；x/y 是舞台尺寸百分比，rotate 是度，rect 为 [左,上,宽,高] 的舞台归一化坐标，画框 inset 为 [上,右,下,左] 的裁切百分比。用 JSON 数字填写同行参数。runway_vh 取 80–240。交互可省略，marker at_t 取 0.1–0.9，长按毫秒取 350–2500；声音可省略，配置为 {src, at_t, gain}。
 
-检查全卷后最后写 codex-artifacts.json：source 固定为 codex_desktop，task_id 取自 brief.json，pages 为有序数组，每项有 page、filename、sha256（原始文件字节的实际 SHA-256）。如需封面，另有 cover: {"sha256":"封面实际摘要"}。这是本地文件清单，不是平台来源证明，无需会话 URL 或消息 ID。不要写入正式卷、数据库或发布状态；通知用户回唐漫阁人工验收。
+每页 2–10 个原画图层，图层命名 motion_01_background.webp 等，图层只用 PNG 或 WebP，音效文件用同页命名的 MP3 或 Ogg。单资源最多 4 MiB，每页资源合计最多 12 MiB。没有生图或保存能力时保留已完成内容并说明缺项，不编造文件验证结果。
+
+逐页核对后最后写 codex-artifacts.json。source 为 codex_desktop，task_id 取 brief.json，pages 为有序 {page,filename,sha256} 数组，assets 为每个动态素材文件名到 SHA-256 摘要的对象。需要封面时填写 cover: {"sha256":"实际摘要"}。回唐漫阁的同一校样界面检查静态原图、滚动及互动，最后由作者确认整卷发布。
 """
 
 
 def _prepare_workspace(draft, task, outline, meta, state):
-    draft.mkdir(parents=True, exist_ok=False)
     context = {k: outline[k] for k in ("title", "subtitle", "era", "source_book_id", "source_chapter_file",
                                         "description", "art_style_anchor", "characters", "tags") if k in outline}
-    context.update({k: task[k] for k in ("task_id", "volume_number", "planned_pages", "require_cover")}, volume=meta)
+    context.update({k: task[k] for k in ("task_id", "volume_number", "planned_pages", "require_cover", "format", "kind")},
+                   volume=meta, allowed_write_root=draft.relative_to(WORKSPACE_ROOT).as_posix(),
+                   motion_example={
+                       "schema_version": SCHEMA, "runway_vh": 120,
+                       "camera_track": [{"t": 0}, {"t": 1, "scale": 1.15}],
+                       "layers": [
+                           {"id": "background", "src": "motion_01_background.webp", "rect": [0, 0, 1, 1],
+                            "keyframes": [{"t": 0}, {"t": 1, "x": -3}]},
+                           {"id": "actor", "src": "motion_01_actor.png", "rect": [.2, .2, .6, .75],
+                            "keyframes": [{"t": 0, "x": -10}, {"t": 1, "x": 12, "rotate": -5}]},
+                       ],
+                       "panel_mask": [{"t": 0, "inset": [18, 12, 18, 12]}, {"t": 1, "inset": [0, 0, 0, 0]}],
+                       "interaction": {"at_t": .55, "trigger": "hold", "label": "按住推门", "hold_ms": 700},
+                   })
+    chapters = _source_chapters(task, outline, meta)
+    draft.mkdir(parents=True, exist_ok=False)
     # Copy a small set of read-only reference material into the dedicated folder,
     # rather than opening the main comics/database workspace in the desktop app.
     refs = draft / "references"
     series = Path(task["vol_dir"]).parent
+    if chapters:
+        refs.mkdir(exist_ok=True)
+        context["source_chapters"] = []
+        for index, (chapter, body) in enumerate(chapters, 1):
+            file = f"source-{index:02d}.md"
+            (refs / file).write_text(body, encoding="utf-8")
+            context["source_chapters"].append({"chapter_file": chapter, "reference_file": f"references/{file}"})
     for name in ("cover.png", "cover.webp"):
         cover = _checked(series / name)
         if cover.is_file():
@@ -221,7 +247,10 @@ def _prepare_workspace(draft, task, outline, meta, state):
     prior = next((v for v in reversed(state["volumes"]) if v["volume_number"] < task["volume_number"] and v["status"] == "completed"), None)
     if prior:
         older = _checked(series / _component(prior["vol_dir"]))
-        if plain_path(older / POLICY).is_file():
+        edition = active_edition(older, prior["planned_pages"])
+        if edition:
+            older, art = edition
+        elif plain_path(older / POLICY).is_file():
             art = published_files(older, prior["planned_pages"])
         else:
             art = {i: _checked(older / n) for i, n in enumerate(_candidate_pages(older), 1)} if older.is_dir() else {}
@@ -236,6 +265,46 @@ def _prepare_workspace(draft, task, outline, meta, state):
     (draft / comic_agent.TASK_FILE).write_text(_INSTRUCTIONS, encoding="utf-8")
 
 
+def _source_chapters(task, outline, meta):
+    book = outline["source_book_id"]
+    with _DB_LOCK, closing(get_conn()) as conn:
+        rows = [dict(row) for row in conn.execute(
+            "SELECT chapter_file, volume_name FROM novel_chapters WHERE book_id=? ORDER BY chapter_order", (book,),
+        )]
+        mapping = _build_chapter_comic_map(conn, book, rows, [{"series_id": task["series_id"]}])
+    chapters = []
+    specified = meta.get("source_chapter_files")
+    if specified is not None:
+        names = {row["chapter_file"] for row in rows}
+        if (not isinstance(specified, list) or not specified or not all(isinstance(name, str) and name in names
+                                                                         for name in specified)
+                or len(set(specified)) != len(specified)):
+            raise ValueError("本卷明确关联的原著章节与小说目录不一致")
+    if not rows:
+        return chapters
+    if Path(book).name != book or book in (".", ".."):
+        raise ValueError("原著目录名称不合法")
+    source_root = (NOVELS_DIR / book / "01_正文").resolve()
+    if not source_root.is_relative_to(NOVELS_DIR.resolve()):
+        raise ValueError("原著目录不在小说库内")
+    paths = {}
+    for path in source_root.rglob("*.md"):
+        if path.is_file() and path.resolve().is_relative_to(source_root):
+            paths.setdefault(path.name, []).append(path)
+    for row in rows:
+        name = row["chapter_file"]
+        if not (name in specified if specified is not None else
+                mapping.get(name, {}).get("volume_number") == task["volume_number"]):
+            continue
+        candidates = paths.get(name, [])
+        exact = [path for path in candidates if path.parent.name == row["volume_name"]]
+        matches = exact or candidates
+        if len(matches) != 1:
+            raise ValueError(f"原著对应章节缺失或不唯一：{name}")
+        chapters.append((name, matches[0].read_text(encoding="utf-8-sig")))
+    return chapters
+
+
 def _open(task):
     draft = _bound_draft(task)
     try:
@@ -248,20 +317,23 @@ def _open(task):
             "task_id": _key(task), "draft_dir": str(draft), "requires_user_submit": True, "message": _WAIT}
 
 
-def start_volume_creation(series_id, volume_number, model_id="", reasoning_effort=""):
+def start_volume_creation(series_id, volume_number, *, remake=False):
     _local()
     with _LOCK:
         state = get_creation_state(series_id)
         if state["agent_busy"]:
             raise ValueError(f"请先验收或停止跟踪《{state['agent_lock']['owner']}》的当前候选稿")
-        available = state["active_volume"] or state["next_volume"]
+        available = (next((row for row in state["volumes"] if row["volume_number"] == volume_number
+                           and row["status"] == "completed" and row["completed_pages"]), None) if remake
+                     else state["active_volume"] or state["next_volume"])
         if not available or available["volume_number"] != volume_number:
             raise ValueError("只能创作当前卷或已解锁的下一卷")
-        task = {"series_id": series_id, "volume_number": volume_number, "engine": comic_agent.ENGINE, "task_id": uuid.uuid4().hex}
+        task = {"series_id": series_id, "volume_number": volume_number, "engine": comic_agent.ENGINE,
+                "task_id": uuid.uuid4().hex, "format": SCHEMA, "kind": "remake" if remake else "new"}
         outline, meta, live = _vol_info(task)
-        if plain_path(live / MANIFEST).exists():
+        if not remake and (plain_path(live / MANIFEST).exists() or plain_path(live / ACTIVE_EDITION).exists()):
             raise ValueError("正式卷已有发布清单")
-        if live.is_dir() and not (live / POLICY).exists() and _candidate_pages(live):
+        if not remake and live.is_dir() and not (live / POLICY).exists() and _candidate_pages(live):
             raise ValueError("此卷已有旧版正式画页，不能改为候选卷；请为新卷创建 Codex 任务")
         book = outline.get("source_book_id")
         with _DB_LOCK, closing(get_conn()) as conn:
@@ -275,15 +347,17 @@ def start_volume_creation(series_id, volume_number, model_id="", reasoning_effor
         task.update(draft_dir=str(draft), vol_dir=str(live), planned_pages=planned, require_cover=not state["has_cover"],
                     title=meta["title"], created_at=time.time(), status="prepared", dispatch_message="候选稿已准备，可在 Codex 打开")
         _prepare_workspace(draft, task, outline, meta, state)
-        require_publication(live)
+        if not remake:
+            require_publication(live)
         with _DB_LOCK, closing(get_conn()) as conn, conn:
             task["db_task_id"] = conn.execute(
                 "INSERT INTO creation_tasks(series_id,volume_number,workspace_path,status,total_pages,completed_pages,message,started_at) "
                 "VALUES (?,?,?,'in_progress',?,0,?,?)", (series_id, volume_number, str(draft), planned, task["dispatch_message"], task["created_at"])
             ).lastrowid
         write_json(_current_path(), task)
-        write_json(live / "status.json", {"series_id": series_id, "volume": volume_number, "status": "in_progress",
-                                         "planned_pages": planned, "completed_pages": 0, "updated_at": time.time()})
+        if not remake:
+            write_json(live / "status.json", {"series_id": series_id, "volume": volume_number, "status": "in_progress",
+                                             "planned_pages": planned, "completed_pages": 0, "updated_at": time.time()})
         sync_workspace_comics()
         return _open(task)
 
@@ -313,15 +387,46 @@ def get_review_draft(series, volume):
     return _bound_draft(task)
 
 
+def _partial_timeline_pages(draft, files, planned_pages):
+    try:
+        script = load_json(draft / "script.json")
+    except (OSError, ValueError):
+        return []
+    if not isinstance(script.get("pages"), list) or script.get("total_pages") != planned_pages:
+        return []
+    available = set(files)
+    preview = []
+    seen = set()
+    for page in script["pages"][:planned_pages]:
+        if not isinstance(page, dict) or not isinstance(page.get("image"), str) or page["image"] not in available:
+            continue
+        number = page.get("page")
+        if type(number) is not int or not 1 <= number <= planned_pages or number in seen:
+            continue
+        if int(IMAGE_FILE.fullmatch(page["image"])[1]) != number:
+            continue
+        try:
+            timeline_assets(page.get("motion_config"), number, required=True)
+        except ValueError:
+            continue
+        preview.append(page)
+        seen.add(number)
+    return preview
+
+
 def get_review_bundle(series, volume):
     with _LOCK:
         task = _for_volume(series, volume)
         draft = get_review_draft(series, volume)
         review = _refresh(task, draft)
-        return {"files": list(review.files) if review else _candidate_pages(draft),
+        files = list(review.files) if review else _candidate_pages(draft)
+        preview = (_partial_timeline_pages(draft, files, task["planned_pages"])
+                   if not review and task.get("format") == SCHEMA else [])
+        return {"files": files,
                 "cover": "cover.png" if task.get("require_cover") and plain_path(draft / "cover.png").is_file() else None,
-                "story": review.story if review else "", "pages": review.pages if review else [],
-                "review_token": review.token(_key(task)) if review else None, "task_id": _key(task)}
+                "story": review.story if review else "", "pages": review.pages if review else preview,
+                "review_token": review.token(_key(task)) if review else None, "task_id": _key(task),
+                "kind": task.get("kind", "new")}
 
 
 def publish_reviewed_volume(series, volume, review_token):
@@ -334,8 +439,14 @@ def publish_reviewed_volume(series, volume, review_token):
             if not conn.execute("SELECT 1 FROM creation_tasks WHERE id=? AND series_id=? AND volume_number=?",
                                 (task.get("db_task_id"), series, volume)).fetchone():
                 raise ValueError("原始建档任务已不存在，请重新创建候选稿")
-        publish_draft(draft, Path(task["vol_dir"]), task["planned_pages"], expected_token=review_token,
-                      task_key=_key(task), **_inspection_args(task))
+        if task.get("format") == SCHEMA:
+            publish_edition(draft, Path(task["vol_dir"]), task["planned_pages"], expected_token=review_token,
+                            task_id=task["task_id"], require_cover=task["require_cover"], remake=task["kind"] == "remake")
+        else:
+            args = _inspection_args(task)
+            args.pop("require_timeline", None)
+            publish_draft(draft, Path(task["vol_dir"]), task["planned_pages"], expected_token=review_token,
+                          task_key=_key(task), **args)
         _update(task, "completed", "整卷经人工验收，已正式入库")
         with _DB_LOCK, closing(get_conn()) as conn, conn:
             conn.execute("UPDATE creation_tasks SET completed_pages=?,completed_at=? WHERE id=?",

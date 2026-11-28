@@ -59,7 +59,7 @@ def offline_hub():
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="tmg_test_"))).resolve()
         app_root, data = root / "app", root / "data"
-        workspace, novel_data = root / "JuQingChuangZuo", root / "novel_data"
+        workspace, novel_data = app_root / "JuQingChuangZuo", root / "novel_data"
         books = novel_data / "books"
         books.mkdir(parents=True)
         lib = root / "tools"
