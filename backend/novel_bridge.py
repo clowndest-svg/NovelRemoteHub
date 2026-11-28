@@ -11,6 +11,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
+from html import escape
 from pathlib import Path
 from typing import Any, Optional
 
@@ -501,9 +503,16 @@ def api_novel_create_book(req: CreateBookReq, request: Request) -> dict[str, Any
     return {"ok": True, "book_id": title, "meta": meta}
 
 
+def _novel_book_path(book: str) -> tuple[str, str]:
+    try:
+        return novel_manager.get_book_path(book, str(NOVELS_DIR))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="本端暂无该小说的正文") from None
+
+
 @router.get("/novel/chapters")
 def api_novel_chapters(book: str, request: Request) -> dict[str, Any]:
-    bpath, btitle = novel_manager.get_book_path(book, str(NOVELS_DIR))
+    bpath, btitle = _novel_book_path(book)
     files = novel_manager.chapter_files(bpath)
     uname = getattr(request.state, "username", "admin")
     cat = {n["book_id"]: n for n in list_novels_catalog(uname)}.get(book, {})
@@ -582,7 +591,7 @@ def api_novel_chapter(book: str, file: str, request: Request) -> dict[str, Any]:
     try:
         content = novel_manager.read_chapter(book, fname, str(NOVELS_DIR))
     except FileNotFoundError:
-        bpath, _ = novel_manager.get_book_path(book, str(NOVELS_DIR))
+        bpath, _ = _novel_book_path(book)
         matches = [p for p in novel_manager.chapter_files(bpath) if Path(p).name == fname]
         if not matches:
             raise HTTPException(status_code=404, detail=f"未找到章节：{fname}")
@@ -675,15 +684,27 @@ def api_novel_tomato_autofix(req: TomatoFixReq, request: Request) -> dict[str, A
 
 @router.get("/novel/cover")
 def api_novel_cover(book: str) -> Response:
-    bpath, btitle = novel_manager.get_book_path(book, str(NOVELS_DIR))
-    sdir = Path(bpath) / "00_设定集"
-    for ext in ("png", "webp", "jpg", "jpeg"):
-        cand = sdir / f"cover.{ext}"
-        if cand.exists() and cand.stat().st_size > 200:
-            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
-            return Response(content=cand.read_bytes(), media_type=mime)
+    try:
+        bpath, btitle = novel_manager.get_book_path(book, str(NOVELS_DIR))
+    except FileNotFoundError:
+        with closing(get_conn()) as conn:
+            row = conn.execute("SELECT title FROM novels WHERE book_id=?", (book,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到小说") from None
+        btitle = row["title"] or book
+    else:
+        sdir = Path(bpath) / "00_设定集"
+        for ext in ("png", "webp", "jpg", "jpeg"):
+            cand = sdir / f"cover.{ext}"
+            try:
+                content = cand.read_bytes()
+            except FileNotFoundError:
+                continue
+            if len(content) > 200:
+                mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+                return Response(content=content, media_type=mime)
     # Dark obsidian + Tang-gold SVG cover matching unified platform aesthetic
-    clean_t = re.sub(r"^[《【\s]+|[》】\s]+$", "", btitle)[:18]
+    clean_t = escape(re.sub(r"^[《【\s]+|[》】\s]+$", "", btitle)[:18])
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 480">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">

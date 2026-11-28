@@ -80,6 +80,36 @@ test('missing series sends no GET, malformed or mismatched pages do not generate
   }
 });
 
+test('temporary network and gateway failures retry once without using cached volume metadata', async () => {
+  for (const first of [new TypeError('fetch failed'), {ok: false, status: 503}]) {
+    let calls = 0;
+    const loader = volumes((_url, options) => {
+      assert.equal(options.cache, 'no-store');
+      if (++calls > 1) return json(book(1, [2, 8]));
+      if (first instanceof Error) throw first;
+      return first;
+    });
+    await loader.load('story', 1, 8);
+    assert.equal(calls, 2);
+    assert.deepEqual(loader.states.map(s => s.status), ['loading', 'ready']);
+    assert.equal(loader.states.at(-1).index, 1);
+  }
+});
+
+test('a second gateway failure finishes and credential or data errors are never retried', async () => {
+  for (const [response, expected, calls] of [
+    [{ok:false,status:503}, 'http', 2], [{ok:false,status:401}, 'auth', 1],
+    [{ok:false,status:403}, 'forbidden', 1], [{ok:false,status:404}, 'missing', 1],
+    [{ok:true,json:async () => { throw new SyntaxError('HTML'); }}, 'invalid', 1]
+  ]) {
+    let actual = 0;
+    const loader = volumes(() => { actual++; return response; });
+    await loader.load('story', 1);
+    assert.equal(actual, calls);
+    assert.equal(loader.states.at(-1).failure, expected);
+  }
+});
+
 for (const action of ['unmount', 'switch account']) {
   test(`${action} discards a late volume response and a late save acknowledgement`, async () => {
     let valid = true;

@@ -207,6 +207,7 @@
           :initial-volume="readerTarget.volumeNumber"
           :initial-page="readerTarget.pageNumber"
           @back-home="navigateBackFromReader"
+          @auth-required="authRequired = true"
           @open-novel="openNovelFromAny"
           @progress-saved="updateResumePoint"
           @toggle-fullscreen="(v) => (isFullscreenReader = v)"

@@ -573,10 +573,11 @@ def api_open_chatgpt(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/series/{series_id}/volumes/{volume_number}")
-def api_volume_pages(series_id: str, volume_number: int) -> dict[str, Any]:
+def api_volume_pages(series_id: str, volume_number: int, response: Response) -> dict[str, Any]:
     data = get_volume_pages(series_id, volume_number)
     if not data["volume"]:
         raise HTTPException(status_code=404, detail="未找到该卷漫画")
+    response.headers["Cache-Control"] = "private, no-store"
     return data
 
 

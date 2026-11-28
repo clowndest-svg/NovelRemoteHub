@@ -23,6 +23,21 @@ class UnifiedHubIntegrationTests(unittest.TestCase):
             hdrs["X-Novel-Token"] = self.admin_token
         return self.runner.run(request_json(self.app_mod.app, path, body, hdrs, jar, method=method))
 
+    def test_synced_novel_without_local_files_keeps_cover_and_returns_404_for_text(self) -> None:
+        from urllib.parse import quote
+        from backend.novel_bridge import api_novel_cover
+
+        title = "集 & 云"
+        self.assertEqual(self.req("/api/novel/books/create", {"title": title})[0], 200)
+        book = quote(title)
+        with patch("backend.novel_bridge.novel_manager.get_book_path", side_effect=FileNotFoundError):
+            cover = api_novel_cover(title)
+            self.assertEqual(cover.media_type, "image/svg+xml")
+            self.assertIn("集 &amp; 云", cover.body.decode())
+            for path in (f"/api/novel/chapters?book={book}", f"/api/novel/chapter?book={book}&file=chapter.md",
+                         "/api/novel/cover?book=missing"):
+                self.assertEqual(self.req(path)[0], 404)
+
     def test_01_unified_schema_and_foreign_keys_cascade(self) -> None:
         conn = self.db.get_conn()
         try:

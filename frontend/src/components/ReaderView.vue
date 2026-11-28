@@ -69,7 +69,8 @@
     <div class="reader-body" :aria-busy="volume.status === 'loading' && !sessionChanged">
       <div v-if="sessionChanged || volume.status !== 'ready'" class="reader-state">
         <p role="status">{{ stateMessage }}</p>
-        <button v-if="!sessionChanged && volume.status === 'error'" class="pill-btn" @click="loadVolume(currentVolNum, volume.targetPage)">重新加载本卷</button>
+        <button v-if="!sessionChanged && volume.failure === 'auth'" class="pill-btn" @click="emit('auth-required')">重新登录</button>
+        <button v-else-if="!sessionChanged && volume.status === 'error'" class="pill-btn" @click="loadVolume(currentVolNum, volume.targetPage)">重新加载本卷</button>
         <button v-if="sessionChanged || volume.status === 'unavailable'" class="pill-btn" @click="leaveReader('back-home')">返回</button>
       </div>
       <!-- Mode A: Full Uncropped Cinema Stage (Touch swipe enabled on mobile) -->
@@ -304,7 +305,7 @@ const props = defineProps({
   initialPage: { type: Number, default: 1 }
 });
 
-const emit = defineEmits(["back-home", "progress-saved", "toggle-fullscreen", "open-novel"]);
+const emit = defineEmits(["back-home", "progress-saved", "toggle-fullscreen", "open-novel", "auth-required"]);
 
 const volume = ref({ status: 'unavailable', volume_number: props.initialVolume, pages: [] });
 const currentVolNum = computed(() => volume.value.volume_number);
@@ -315,6 +316,11 @@ const pendingExit = ref(null);
 const stateMessage = computed(() => {
   if (sessionChanged.value) return '登录状态已变化，请返回后重新打开漫画。';
   if (volume.value.status === 'loading') return `正在加载第 ${currentVolNum.value} 卷…`;
+  if (volume.value.failure === 'auth') return '登录已失效，请重新登录。';
+  if (volume.value.failure === 'forbidden') return '当前账号无法访问本卷。';
+  if (volume.value.failure === 'missing') return '找不到本卷，请返回目录或选择其他卷。';
+  if (volume.value.failure === 'invalid') return '本卷返回的数据不完整，请重试。';
+  if (volume.value.failure === 'timeout' || volume.value.failure === 'network') return '读取本卷时连接超时或中断，请重试。';
   if (volume.value.status === 'error') return `第 ${currentVolNum.value} 卷加载失败，可重新加载或切换卷目。`;
   if (volume.value.status === 'empty') return '本卷还没有分镜，可在上方选择其他卷目。';
   return '暂无可阅读的漫画。';

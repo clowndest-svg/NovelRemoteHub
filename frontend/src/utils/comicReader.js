@@ -1,43 +1,357 @@
 const positiveInteger = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 
 // A volume is published atomically; the selector is never the owner of previously loaded pages.
-export function createComicVolumeLoader({ request, onState, isCurrentSession }) {
-  let active = true;
-  let latest;
+export function createComicVolumeLoader({ request, onState, isCurrentSession } = {}) {
+  const MAX_ATTEMPTS = 2;
+  const ATTEMPT_TIMEOUT_MS = 7500;
+  const RETRYABLE_STATUSES = new Set([408, 502, 503, 504]);
 
-  async function load(seriesId, volumeNumber, targetPage = 1) {
-    latest?.abort();
-    if (!active || !isCurrentSession()) return;
-    const controller = new AbortController();
-    latest = controller;
-    const current = () => active && latest === controller && isCurrentSession();
-    const base = { series_id: seriesId, volume_number: Number(volumeNumber), targetPage, pages: [], index: 0 };
-    if (!seriesId || !positiveInteger(volumeNumber)) {
-      onState({ ...base, status: 'unavailable' });
+  let requestSeq = 0;
+  let activeController = null;
+  let disposed = false;
+
+  function toPositiveInt(value) {
+    if (
+      value === null ||
+      value === undefined ||
+      value === "" ||
+      typeof value === "boolean"
+    ) {
+      return null;
+    }
+    if (typeof positiveInteger === "function") {
+      const parsed = positiveInteger(value);
+      if (typeof parsed === "number" && Number.isInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+      if (parsed === true) {
+        const numeric = Number(value);
+        if (Number.isInteger(numeric) && numeric > 0) {
+          return numeric;
+        }
+      }
+      return null;
+    }
+    const numeric = Number(value);
+    return Number.isInteger(numeric) && numeric > 0 ? numeric : null;
+  }
+
+  function normalizeSeriesId(value) {
+    if (typeof value === "string") {
+      return value.trim();
+    }
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return String(value);
+    }
+    return "";
+  }
+
+  function isSessionActive() {
+    return typeof isCurrentSession === "function" ? Boolean(isCurrentSession()) : true;
+  }
+
+  function isStale(seq) {
+    return disposed || seq !== requestSeq || !isSessionActive();
+  }
+
+  function emit(seq, state) {
+    if (isStale(seq) || typeof onState !== "function") {
       return;
     }
-    onState({ ...base, status: 'loading' });
-    const timeout = setTimeout(() => controller.abort(), 15000);
-    try {
-      const res = await request(`/api/series/${encodeURIComponent(seriesId)}/volumes/${base.volume_number}`, { signal: controller.signal });
-      if (!current()) return;
-      if (!res.ok) throw new Error('Volume unavailable');
-      const data = await res.json();
-      if (!current()) return;
-      const belongs = row => row && (row.series_id == null || row.series_id === seriesId) &&
-        (row.volume_number == null || Number(row.volume_number) === base.volume_number);
-      if (!Array.isArray(data?.pages) || (data.volume != null && !belongs(data.volume)) ||
-          !data.pages.every(p => belongs(p) && positiveInteger(p.page_number))) throw new Error('Invalid volume');
-      const index = Math.max(0, data.pages.findIndex(p => Number(p.page_number) === Number(targetPage)));
-      onState({ ...base, status: data.pages.length ? 'ready' : 'empty', pages: data.pages, index });
-    } catch {
-      if (current()) onState({ ...base, status: 'error' });
-    } finally {
-      clearTimeout(timeout);
+    onState(state);
+  }
+
+  function abortActive() {
+    if (activeController) {
+      const controller = activeController;
+      activeController = null;
+      controller.abort();
     }
   }
 
-  return { load, dispose() { active = false; latest?.abort(); } };
+  function getResponseStatus(response) {
+    if (typeof response.status === "number" && Number.isFinite(response.status)) {
+      return response.status;
+    }
+    return null;
+  }
+
+  function isResponseOk(response, status) {
+    if (typeof response.ok === "boolean") {
+      return response.ok;
+    }
+    if (status !== null) {
+      return status >= 200 && status < 300;
+    }
+    return false;
+  }
+
+  function classifyHttpFailure(status) {
+    if (status === 401) {
+      return "auth";
+    }
+    if (status === 403) {
+      return "forbidden";
+    }
+    if (status === 404) {
+      return "missing";
+    }
+    return "http";
+  }
+
+  function validatePayload(data, expectedSeriesId, expectedVolumeNumber) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return null;
+    }
+    if (!Array.isArray(data.pages)) {
+      return null;
+    }
+
+    if (data.series_id !== undefined && data.series_id !== null) {
+      if (normalizeSeriesId(data.series_id) !== expectedSeriesId) {
+        return null;
+      }
+    }
+    if (data.volume_number !== undefined && data.volume_number !== null) {
+      if (toPositiveInt(data.volume_number) !== expectedVolumeNumber) {
+        return null;
+      }
+    }
+
+    if (data.volume !== undefined && data.volume !== null) {
+      if (typeof data.volume !== "object" || Array.isArray(data.volume)) {
+        return null;
+      }
+      if (data.volume.series_id !== undefined && data.volume.series_id !== null) {
+        if (normalizeSeriesId(data.volume.series_id) !== expectedSeriesId) {
+          return null;
+        }
+      }
+      if (
+        data.volume.volume_number !== undefined &&
+        data.volume.volume_number !== null
+      ) {
+        if (toPositiveInt(data.volume.volume_number) !== expectedVolumeNumber) {
+          return null;
+        }
+      }
+    }
+
+    for (let i = 0; i < data.pages.length; i += 1) {
+      const page = data.pages[i];
+      if (!page || typeof page !== "object" || Array.isArray(page)) {
+        return null;
+      }
+      if (toPositiveInt(page.page_number) === null ||
+          (page.series_id != null && page.series_id !== expectedSeriesId) ||
+          (page.volume_number != null && toPositiveInt(page.volume_number) !== expectedVolumeNumber)) {
+        return null;
+      }
+    }
+
+    return data.pages;
+  }
+
+  async function fetchAttempt(url, seq) {
+    const controller = new AbortController();
+    activeController = controller;
+
+    let timedOut = false;
+    let timeoutId = null;
+
+    const clearTimer = () => {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+
+    let onAbort;
+    const abortPromise = new Promise((_, reject) => {
+      onAbort = () => {
+        clearTimer();
+        reject(new Error(timedOut ? "timeout" : "aborted"));
+      };
+      if (controller.signal.aborted) {
+        onAbort();
+      } else {
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+    abortPromise.catch(() => {});
+
+    timeoutId = setTimeout(() => {
+      timeoutId = null;
+      timedOut = true;
+      controller.abort();
+    }, ATTEMPT_TIMEOUT_MS);
+
+    try {
+      let requestPromise;
+      try {
+        requestPromise = Promise.resolve(
+          request(url, {
+            signal: controller.signal,
+            cache: "no-store",
+          })
+        );
+      } catch (syncError) {
+        requestPromise = Promise.reject(syncError);
+      }
+      requestPromise.catch(() => {});
+
+      const response = await Promise.race([requestPromise, abortPromise]);
+
+      if (isStale(seq)) {
+        return { outcome: "stale" };
+      }
+
+      if (!response || typeof response !== "object") {
+        return { outcome: "error", failure: "invalid", retryable: false };
+      }
+
+      const status = getResponseStatus(response);
+      if (!isResponseOk(response, status)) {
+        if (status !== null && RETRYABLE_STATUSES.has(status)) {
+          return { outcome: "error", failure: "http", retryable: true };
+        }
+        return {
+          outcome: "error",
+          failure: classifyHttpFailure(status),
+          retryable: false,
+        };
+      }
+
+      if (typeof response.json !== "function") {
+        return { outcome: "error", failure: "invalid", retryable: false };
+      }
+
+      let jsonPromise;
+      try {
+        jsonPromise = Promise.resolve(response.json());
+      } catch (syncError) {
+        jsonPromise = Promise.reject(syncError);
+      }
+      jsonPromise.catch(() => {});
+
+      let data;
+      try {
+        data = await Promise.race([jsonPromise, abortPromise]);
+      } catch {
+        if (isStale(seq)) {
+          return { outcome: "stale" };
+        }
+        if (timedOut) {
+          return { outcome: "error", failure: "timeout", retryable: true };
+        }
+        return { outcome: "error", failure: "invalid", retryable: false };
+      }
+
+      if (isStale(seq)) {
+        return { outcome: "stale" };
+      }
+
+      return { outcome: "data", data };
+    } catch {
+      if (isStale(seq)) {
+        return { outcome: "stale" };
+      }
+      if (timedOut) {
+        return { outcome: "error", failure: "timeout", retryable: true };
+      }
+      return { outcome: "error", failure: "network", retryable: true };
+    } finally {
+      clearTimer();
+      controller.signal.removeEventListener("abort", onAbort);
+      if (activeController === controller) {
+        activeController = null;
+      }
+    }
+  }
+
+  async function load(rawSeriesId, rawVolumeNumber, rawTargetPage = 1) {
+    const seq = ++requestSeq;
+    abortActive();
+
+    if (isStale(seq)) {
+      return;
+    }
+
+    const seriesId = normalizeSeriesId(rawSeriesId);
+    const volumeNumber = toPositiveInt(rawVolumeNumber);
+    const targetPage = toPositiveInt(rawTargetPage);
+
+    const baseState = {
+      series_id: seriesId,
+      volume_number: volumeNumber,
+      targetPage,
+      pages: [],
+      index: 0,
+    };
+
+    if (!seriesId || !volumeNumber) {
+      emit(seq, { ...baseState, status: "unavailable" });
+      return;
+    }
+
+    emit(seq, { ...baseState, status: "loading" });
+
+    if (isStale(seq)) {
+      return;
+    }
+
+    const url = `/api/series/${encodeURIComponent(seriesId)}/volumes/${volumeNumber}`;
+
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+      if (isStale(seq)) {
+        return;
+      }
+
+      const result = await fetchAttempt(url, seq);
+
+      if (result.outcome === "stale" || isStale(seq)) {
+        return;
+      }
+
+      if (result.outcome === "data") {
+        const pages = validatePayload(result.data, seriesId, volumeNumber);
+        if (!pages) {
+          emit(seq, { ...baseState, status: "error", failure: "invalid" });
+          return;
+        }
+        if (pages.length === 0) {
+          emit(seq, { ...baseState, status: "empty", pages: [], index: 0 });
+          return;
+        }
+        const matchedIndex =
+          targetPage !== null
+            ? pages.findIndex((page) => toPositiveInt(page.page_number) === targetPage)
+            : -1;
+        emit(seq, {
+          ...baseState,
+          status: "ready",
+          pages,
+          index: matchedIndex >= 0 ? matchedIndex : 0,
+        });
+        return;
+      }
+
+      if (result.retryable && attempt < MAX_ATTEMPTS) {
+        continue;
+      }
+
+      emit(seq, { ...baseState, status: "error", failure: result.failure });
+      return;
+    }
+  }
+
+  function dispose() {
+    disposed = true;
+    requestSeq += 1;
+    abortActive();
+  }
+
+  return { load, dispose };
 }
 
 export function comicPosition(volume, index, readMode) {
