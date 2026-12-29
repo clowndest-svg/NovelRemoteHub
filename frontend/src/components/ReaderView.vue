@@ -74,7 +74,13 @@
         <button v-if="sessionChanged || volume.status === 'unavailable'" class="pill-btn" @click="leaveReader('back-home')">返回</button>
       </div>
       <!-- Mode A: Full Uncropped Cinema Stage (Touch swipe enabled on mobile) -->
-      <div v-else-if="readMode === 'cinema'" class="cinema-stage-wrap" @touchstart="onTouchStart" @touchend="onTouchEnd">
+      <div
+        v-else-if="readMode === 'cinema'"
+        class="cinema-stage-wrap"
+        @touchstart.passive="onTouchStart"
+        @touchmove.passive="onTouchMove"
+        @touchend="onTouchEnd"
+      >
         <button class="nav-arrow left" aria-label="上一幕" :disabled="currentPageIdx <= 0" @click="prevPage">
           <ChevronLeft :size="22" />
         </button>
@@ -131,7 +137,7 @@
               :progress="sceneProgress[p.page_number] ?? 0"
               :active="Math.abs(idx - currentPageIdx) <= 1"
               :show-bubbles="showBubbles"
-              :sound-enabled="soundOn && idx === currentPageIdx"
+              :sound-enabled="soundOn && Math.abs(idx - currentPageIdx) <= 1"
               :interaction-completed="isInteractionDone(p)"
               @interaction-complete="markInteractionDone(p)"
             />
@@ -169,7 +175,7 @@
           <div class="panel-group">
             <div class="group-title">基础与镜头</div>
             <label class="field-label">镜头稳帧模式</label>
-            <ThemeChoice v-model="draftMotion.camera" label="镜头运动" :options="[{value:'still', label:'静止稳帧（推荐 · 零抖动不裁切）'}, {value:'slow_zoom_in', label:'极缓推近 (Slow Zoom)'}, {value:'gentle_sway', label:'微风轻拂 (Gentle Sway)'}]" />
+            <ThemeChoice v-model="draftMotion.camera" label="镜头运动" :options="[{value:'still', label:'静止稳帧（推荐 · 零抖动不裁切）'}, {value:'slow_zoom_in', label:'极缓推近 (Slow Zoom In)'}, {value:'slow_zoom_out', label:'极缓拉远 (Slow Zoom Out)'}, {value:'gentle_sway', label:'微风轻拂 (Gentle Sway)'}, {value:'pan_left', label:'轻缓左摇 (Pan Left)'}, {value:'pan_right', label:'轻缓右摇 (Pan Right)'}, {value:'pan_up', label:'轻缓上移 (Pan Up)'}, {value:'pan_down', label:'轻缓下移 (Pan Down)'}, {value:'bounce_zoom', label:'呼吸变焦 (Bounce Zoom)'}, {value:'impact_shake', label:'震撼微颤 (Impact Shake)'}]" />
 
             <label class="field-label">连播速度：{{ speedMultiplier }}x</label>
             <input v-model.number="speedMultiplier" type="range" min="0.5" max="2.0" step="0.25" class="gold-range" />
@@ -200,9 +206,9 @@
       </aside>
     </div>
 
-    <!-- Classical Tang Scroll Narration Ribbon + Auto-Play Switch (Matching ui_reader.png) -->
-    <div v-if="showSubtitles && currentPage" class="narration-dock">
-      <div class="narration-pill">
+    <!-- Classical Tang Scroll Narration Ribbon + Auto-Play Switch (Decoupled so hiding subtitles keeps autoplay accessible) -->
+    <div v-if="currentPage && (showSubtitles || readMode === 'cinema')" class="narration-dock" :class="{ 'is-compact': !showSubtitles }">
+      <div v-if="showSubtitles" class="narration-pill">
         <span class="nar-badge font-serif-tang">第 {{ currentPage.page_number }} 幕 · {{ currentPage.title }}</span>
         <span class="nar-text">{{ currentPage.narration || currentPage.title }}</span>
         <span v-if="currentPage.dialogue" class="nar-quote font-serif-tang">{{ currentPage.dialogue }}</span>
@@ -227,7 +233,7 @@
           :class="{ active: idx === currentPageIdx, pending: !p.has_image }"
           @click="jumpToPage(idx)"
         >
-          <img v-if="p.has_image" :src="assetUrl(p.image_rel_path)" :alt="p.title" />
+          <img v-if="p.has_image" :src="assetUrl(p.thumb_rel_path || p.image_rel_path)" :alt="p.title" loading="lazy" decoding="async" fetchpriority="low" />
           <span v-else class="thumb-num-only">{{ p.page_number }}</span>
           <span class="thumb-badge">{{ String(p.page_number).padStart(2, '0') }}</span>
         </button>
@@ -295,7 +301,7 @@ import { computeRunwayProgress, isMotionTimeline, parseMotionTimeline, sampleWin
 import DynamicMangaFrame from "./DynamicMangaFrame.vue";
 import MotionTimelineStage from "./MotionTimelineStage.vue";
 import { soundEngine } from "../utils/soundEngine";
-import { apiFetch, assetUrl } from "../utils/urlBase";
+import { apiFetch, assetUrl, readSessionMarker } from "../utils/urlBase";
 
 const props = defineProps({
   isAdmin: Boolean,
@@ -366,16 +372,7 @@ function clearTimelineRuntime() {
 // apiFetch selects the session at dispatch time. Check before each dispatch AND after
 // each await, including cookie-only sessions and account changes in another tab.
 function sessionMarker() {
-  let token = '', loggedOut = '';
-  try {
-    token = localStorage.getItem('novel_token');
-    loggedOut = localStorage.getItem('tmg_logged_out');
-  } catch { /* Some WebViews only allow cookie-based sessions. */ }
-  if (!token) {
-    try { token = document.cookie.match(/(?:^|;\s*)novel_token=([^;]*)/)?.[1] || ''; }
-    catch { return null; }
-  }
-  return JSON.stringify([token, loggedOut]);
+  return readSessionMarker();
 }
 const originalSession = sessionMarker();
 function isCurrentSession() {
@@ -468,7 +465,7 @@ watch(
     saveTip.value = '';
     if (!val) return;
     if (isMotionTimeline(val.motion_config)) {
-      soundEngine.stopAmbient();
+      soundEngine.setEnabled(false);
       return;
     }
     Object.assign(draftMotion, {
@@ -483,8 +480,10 @@ watch(
       ...(val.motion_config || {})
     });
     if (soundOn.value) {
-      soundEngine.playAmbient(draftMotion.ambient_sound || "winter_wind");
+      soundEngine.setEnabled(true, draftMotion.ambient_sound || "winter_wind");
       soundEngine.playPageChime(val.page_number);
+    } else {
+      soundEngine.setEnabled(false);
     }
   },
   { immediate: true }
@@ -582,16 +581,25 @@ async function saveMotionPreset() {
 }
 
 let touchStartX = 0;
+let touchStartY = 0;
+let touchMulti = false;
 function onTouchStart(e) {
-  if (e.changedTouches && e.changedTouches[0]) {
+  touchMulti = (e.touches?.length || 0) > 1;
+  if (!touchMulti && e.changedTouches && e.changedTouches[0]) {
     touchStartX = e.changedTouches[0].clientX;
+    touchStartY = e.changedTouches[0].clientY;
   }
 }
+function onTouchMove(e) {
+  if ((e.touches?.length || 0) > 1) touchMulti = true;
+}
 function onTouchEnd(e) {
-  if (!e.changedTouches || !e.changedTouches[0]) return;
+  if (touchMulti || !e.changedTouches || !e.changedTouches[0]) return;
   const dx = e.changedTouches[0].clientX - touchStartX;
-  if (dx < -45) nextPage();
-  else if (dx > 45) prevPage();
+  const dy = e.changedTouches[0].clientY - touchStartY;
+  if (Math.abs(dx) <= 45 || Math.abs(dx) <= Math.abs(dy) * 1.3) return;
+  if (dx < 0) nextPage();
+  else prevPage();
 }
 
 function nextPage() {
@@ -697,19 +705,35 @@ function stopAutoPlay() {
 function toggleSound() {
   soundOn.value = !soundOn.value;
   if (currentPageIsTimeline.value) {
-    soundEngine.stopAmbient();
+    soundEngine.setEnabled(false);
   } else {
     soundEngine.setEnabled(soundOn.value, draftMotion.ambient_sound || "winter_wind");
+  }
+}
+
+let usedNativeFullscreen = false;
+function onFullscreenChange() {
+  if (typeof document === "undefined") return;
+  if (usedNativeFullscreen && !document.fullscreenElement && isImmersive.value) {
+    usedNativeFullscreen = false;
+    isImmersive.value = false;
+    emit("toggle-fullscreen", false);
   }
 }
 
 function toggleImmersive() {
   isImmersive.value = !isImmersive.value;
   emit("toggle-fullscreen", isImmersive.value);
-  if (isImmersive.value && document.documentElement.requestFullscreen) {
-    document.documentElement.requestFullscreen().catch(() => {});
-  } else if (!isImmersive.value && document.fullscreenElement) {
-    document.exitFullscreen().catch(() => {});
+  if (isImmersive.value && typeof document !== "undefined" && document.documentElement?.requestFullscreen) {
+    usedNativeFullscreen = true;
+    document.documentElement.requestFullscreen().catch(() => {
+      usedNativeFullscreen = false;
+    });
+  } else if (!isImmersive.value) {
+    usedNativeFullscreen = false;
+    if (typeof document !== "undefined" && document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
   }
 }
 
@@ -775,6 +799,9 @@ defineExpose({ handleBack, flushReadingProgress });
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('storage', isCurrentSession);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+  }
   reducedQuery?.addEventListener?.('change', onReducedMotionChange);
 });
 
@@ -786,10 +813,13 @@ onBeforeUnmount(() => {
   clearTimeout(tipTimer);
   cancelAnimationFrame(scrollFrame);
   stopAutoPlay();
-  soundEngine.stopAmbient();
+  soundEngine.setEnabled(false);
   emit('toggle-fullscreen', false);
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('storage', isCurrentSession);
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }
   reducedQuery?.removeEventListener?.('change', onReducedMotionChange);
 });
 </script>
@@ -1048,6 +1078,10 @@ onBeforeUnmount(() => {
   background: rgba(18, 14, 11, 0.95);
   border-top: 1px solid rgba(216, 177, 110, 0.16);
 }
+.narration-dock.is-compact {
+  justify-content: flex-end;
+  padding-block: 5px;
+}
 
 .narration-pill {
   flex: 1;
@@ -1267,6 +1301,9 @@ onBeforeUnmount(() => {
     max-height: 92px;
     overflow-y: auto;
   }
+  .narration-dock.is-compact {
+    display: none;
+  }
   .autoplay-pill {
     display: none;
   }
@@ -1277,7 +1314,7 @@ onBeforeUnmount(() => {
     display: flex;
     align-items: center;
     justify-content: space-around;
-    height: 58px;
+    height: calc(58px + env(safe-area-inset-bottom, 0px));
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background: rgba(18, 14, 10, 0.96);
     border-top: 1px solid rgba(216, 177, 110, 0.25);

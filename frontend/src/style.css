@@ -16,6 +16,11 @@
   padding: 0;
 }
 
+::selection {
+  background: rgba(216, 177, 110, 0.3);
+  color: #ffe4b5;
+}
+
 html,
 body,
 #app {
@@ -26,6 +31,8 @@ body,
   font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   overflow: hidden;
   overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -78,12 +85,48 @@ body,
   4% { opacity: 0.7; }
   8% { opacity: 0.42; }
 }
+
+/* 9 Full Uncropped Dynamic Manga Camera Motions */
 @keyframes cam-slow-zoom-in {
   0% { transform: scale(1.0); }
   100% { transform: scale(1.05); }
+}
+@keyframes cam-slow-zoom-out {
+  0% { transform: scale(1.05); }
+  100% { transform: scale(1.0); }
+}
+@keyframes cam-pan-right {
+  0% { transform: scale(1.035) translate3d(-1.35%, 0, 0); }
+  100% { transform: scale(1.035) translate3d(1.35%, 0, 0); }
+}
+@keyframes cam-pan-left {
+  0% { transform: scale(1.035) translate3d(1.35%, 0, 0); }
+  100% { transform: scale(1.035) translate3d(-1.35%, 0, 0); }
+}
+@keyframes cam-pan-up {
+  0% { transform: scale(1.035) translate3d(0, 1.35%, 0); }
+  100% { transform: scale(1.035) translate3d(0, -1.35%, 0); }
+}
+@keyframes cam-pan-down {
+  0% { transform: scale(1.035) translate3d(0, -1.35%, 0); }
+  100% { transform: scale(1.035) translate3d(0, 1.35%, 0); }
 }
 @keyframes cam-gentle-sway {
   0% { transform: scale(1.02) translate3d(-0.6%, 0, 0); }
   50% { transform: scale(1.03) translate3d(0.6%, 0, 0); }
   100% { transform: scale(1.02) translate3d(-0.6%, 0, 0); }
+}
+@keyframes cam-impact-shake {
+  0%, 100% { transform: scale(1.01) translate3d(0, 0, 0); }
+  4% { transform: scale(1.03) translate3d(-1.1%, 0.7%, 0); }
+  8% { transform: scale(1.03) translate3d(1.1%, -0.7%, 0); }
+  12% { transform: scale(1.025) translate3d(-0.7%, -0.5%, 0); }
+  16% { transform: scale(1.02) translate3d(0.6%, 0.4%, 0); }
+  22% { transform: scale(1.015) translate3d(0, 0, 0); }
+}
+@keyframes cam-bounce-zoom {
+  0% { transform: scale(1.0); }
+  48% { transform: scale(1.055); }
+  72% { transform: scale(1.028); }
+  100% { transform: scale(1.045); }
 }

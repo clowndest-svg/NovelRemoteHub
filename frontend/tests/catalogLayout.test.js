@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,7 +83,7 @@ test('catalogue and detail at phone, tablet and desktop widths', { skip }, async
       import HomeView from '/src/components/HomeView.vue'; import '/src/style.css'; import '/src/dialogs.css';
       (${exercise.toString()})({createApp,h,ref,nextTick,HomeView}).then(() => parent.postMessage('pass','*'), e => parent.postMessage(e.message,'*'));`;
     const bundle = await build({
-      configFile: false, publicDir: false, root: fileURLToPath(new URL('../', import.meta.url)), logLevel: 'silent',
+      configFile: false, publicDir: false, root: realpathSync.native(fileURLToPath(new URL('../', import.meta.url))), logLevel: 'silent',
       plugins: [vuePlugin(), { name: 'catalog-test', resolveId: (id) => id === entry ? `\0${entry}` : null, load: (id) => id === `\0${entry}` ? sources : null }],
       build: { write: false, cssCodeSplit: false, rollupOptions: { input: entry, output: { format: 'iife', name: 'CatalogTest' } } }
     });

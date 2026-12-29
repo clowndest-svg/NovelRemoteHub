@@ -33,3 +33,22 @@ test('云端站点只刷新作品目录', async () => {
   assert.match((await syncWorkspace(request, {cloudWeb: true})).message, /目录已刷新/);
   assert.deepEqual(paths, ['/api/creation/sync']);
 });
+
+test('同步接口返回 busy:true 或 503 LOCAL_DB_UNAVAILABLE 时给出精确提示', async () => {
+  let step = 0;
+  const busyRes = await syncWorkspace(async () => {
+    step++;
+    if (step === 1) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    return { ok: true, status: 200, json: async () => ({ ok: false, busy: true }) };
+  }, { cloudWeb: false });
+  assert.equal(busyRes.retryCloudOnly, true);
+  assert.match(busyRes.message, /正在进行中/);
+
+  const dbUnavailable = await syncWorkspace(async () => ({
+    ok: false,
+    status: 503,
+    json: async () => ({ ok: false, code: 'LOCAL_DB_UNAVAILABLE' })
+  }), { cloudWeb: false });
+  assert.equal(dbUnavailable.retryCloudOnly, false);
+  assert.match(dbUnavailable.message, /数据库暂不可用/);
+});

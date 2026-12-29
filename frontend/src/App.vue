@@ -15,7 +15,7 @@
           </div>
         </div>
 
-        <nav v-if="!authRequired" class="nav-list" aria-label="主导航">
+        <nav v-if="!authRequired && !bootError && !booting" class="nav-list" aria-label="主导航">
           <button class="nav-item" :class="{ active: activeTab === 'home' }" @click="goTab('home')">
             <Home :size="18" class="nav-svg" />
             <div>
@@ -79,7 +79,7 @@
           <span class="m-title font-serif-tang">{{ mobileSectionTitle }}</span>
         </button>
 
-        <nav v-if="!authRequired" class="top-tabs" aria-label="栏目">
+        <nav v-if="!authRequired && !bootError && !booting" class="top-tabs" aria-label="栏目">
           <button class="top-tab" :aria-current="activeTab === 'home' ? 'page' : undefined" @click="goTab('home')">漫阁</button>
           <button class="top-tab" :aria-current="activeTab === 'bookshelf' ? 'page' : undefined" @click="goTab('bookshelf')">藏书阁</button>
           <button class="top-tab" @click="openDefaultReader">动态漫</button>
@@ -134,7 +134,21 @@
 
       <!-- Active View -->
       <main class="view-body">
-        <div v-if="authRequired" class="auth-gate-card">
+        <section v-if="booting" class="catalog-status" aria-live="polite">
+          <BookOpen :size="30" aria-hidden="true" />
+          <h2 class="font-serif-tang">正在连接唐漫阁…</h2>
+        </section>
+
+        <section v-else-if="bootError" class="catalog-status" role="alert">
+          <BookOpen :size="30" aria-hidden="true" />
+          <h2 class="font-serif-tang">{{ bootError }}</h2>
+          <p>未能验证服务状态，你的登录凭证与阅读记录保持完好。</p>
+          <button class="btn-gold" :disabled="bootRetrying" @click="retryBoot">
+            {{ bootRetrying ? "正在重连…" : "重新连接服务" }}
+          </button>
+        </section>
+
+        <div v-else-if="authRequired" class="auth-gate-card">
           <div class="auth-seal font-serif-tang">✦ 唐漫阁 × 智笔云枢 · 统一通行证 ✦</div>
           <h2 class="font-serif-tang">{{ registering ? "注册读者账号" : "登录唐漫阁" }}</h2>
           <p>用同一账号阅读小说和动态漫，同步你的阅读位置。</p>
@@ -153,14 +167,14 @@
               type="password"
               aria-label="密码"
               :autocomplete="registering ? 'new-password' : 'current-password'"
-              :minlength="registering ? 4 : undefined"
+              :minlength="registering ? 8 : undefined"
               required
-              :placeholder="registering ? '密码（至少 4 位）' : '请输入登录密码'"
+              :placeholder="registering ? '密码（至少 8 位）' : '请输入登录密码'"
               class="auth-input"
             />
             <div v-if="loginError" role="alert" class="auth-error">{{ loginError }}</div>
-            <button type="submit" class="btn-gold" :disabled="loginBusy">
-              {{ loginBusy ? "请稍候…" : registering ? "注册并进入" : "登录" }}
+            <button type="submit" class="btn-gold" :disabled="loginBusy || loginCooldown > 0">
+              {{ loginCooldown > 0 ? `请等待 ${loginCooldown}s…` : loginBusy ? "请稍候…" : registering ? "注册并进入" : "登录" }}
             </button>
           </form>
           <button type="button" class="btn-novel-link" :disabled="loginBusy" @click="registering = !registering; loginError = ''; loginForm.password = ''; if (registering) loginForm.username = ''">
@@ -178,8 +192,9 @@
         </section>
         <template v-else>
         <HomeView
-          v-if="activeTab === 'home'" ref="homeRef" :key="currentUser.username"
+          v-if="activeTab === 'home'" ref="homeRef" :key="`${currentUser.username}:${sessionEpoch}`"
           :is-admin="isAdmin"
+          :user-key="`${currentUser.username}:${sessionEpoch}`"
           :series-list="seriesList"
           @open-reader="openReader"
           @toggle-bookshelf="toggleBookshelf"
@@ -207,7 +222,7 @@
           :initial-volume="readerTarget.volumeNumber"
           :initial-page="readerTarget.pageNumber"
           @back-home="navigateBackFromReader"
-          @auth-required="authRequired = true"
+          @auth-required="handleAuthRequired"
           @open-novel="openNovelFromAny"
           @progress-saved="updateResumePoint"
           @toggle-fullscreen="(v) => (isFullscreenReader = v)"
@@ -222,7 +237,7 @@
         <NovelHubView
           v-else-if="activeTab === 'novel'"
           ref="novelHubRef"
-          :key="currentUser.username"
+          :key="`${currentUser.username}:${sessionEpoch}`"
           :is-admin="isAdmin"
           :novels-catalog="novelsList"
           :initial-book-id="novelNavTarget.bookId"
@@ -231,6 +246,8 @@
           @open-studio="openStudioFromNovel"
           @open-comic-reader="openReader"
           @toggle-novel-bookshelf="toggleNovelBookshelf"
+          @novel-progress-saved="updateNovelResumePoint"
+          @auth-required="handleAuthRequired"
           @refresh-novels="fetchNovels"
           @refresh-series="fetchSeries"
           @toast="showToast"
@@ -240,7 +257,7 @@
     </div>
 
     <!-- Mobile APK 5-Tab Bottom Navigation Bar (Matching ui_mobile_apk.png) -->
-    <nav v-if="!authRequired && !isFullscreenReader" class="mobile-bottom-nav" aria-label="主导航">
+    <nav v-if="!authRequired && !bootError && !booting && !isFullscreenReader" class="mobile-bottom-nav" aria-label="主导航">
       <button class="m-nav-btn" :class="{ active: activeTab === 'novel' }" @click="openNovelHub">
         <BookOpen :size="18" />
         <span>小说</span>
@@ -319,18 +336,20 @@
           <input v-model="switchForm.password" type="password" required autocomplete="current-password" aria-label="目标账号密码" placeholder="输入该账号密码" class="auth-input" />
           <div v-if="acctError" class="auth-error">{{ acctError }}</div>
           <div class="modal-actions">
-            <button type="submit" class="btn-gold" :disabled="switchBusy">{{ switchBusy ? "正在切换…" : "确认切换" }}</button>
+            <button type="submit" class="btn-gold" :disabled="switchBusy || acctCooldown > 0">
+              {{ acctCooldown > 0 ? `请等待 ${acctCooldown}s…` : switchBusy ? "正在切换…" : "确认切换" }}
+            </button>
             <button type="button" class="btn-secondary" :disabled="switchBusy" @click="setAccountTab('profile')">返回</button>
           </div>
         </form>
 
         <form v-else-if="acctTab === 'pwd'" class="auth-form" @submit.prevent="submitChangePassword">
           <input v-model="pwdForm.old_password" type="password" required placeholder="当前原密码" class="auth-input" />
-          <input v-model="pwdForm.new_password" type="password" required placeholder="新密码（至少4位）" class="auth-input" />
+          <input v-model="pwdForm.new_password" type="password" minlength="8" required placeholder="新密码（至少 8 位）" class="auth-input" />
           <div v-if="acctError" class="auth-error">{{ acctError }}</div>
           <div class="modal-actions">
-            <button type="submit" class="btn-gold">保存新密码</button>
-            <button type="button" class="btn-secondary" @click="setAccountTab('profile')">返回</button>
+            <button type="submit" class="btn-gold" :disabled="acctActionBusy">{{ acctActionBusy ? "正在保存…" : "保存新密码" }}</button>
+            <button type="button" class="btn-secondary" :disabled="acctActionBusy" @click="setAccountTab('profile')">返回</button>
           </div>
         </form>
 
@@ -342,11 +361,13 @@
           </div>
           <form class="auth-form" @submit.prevent="submitRegisterUser">
             <input v-model.trim="regForm.username" type="text" required placeholder="新账号用户名 (2-32位)" class="auth-input" />
-            <input v-model="regForm.password" type="password" required placeholder="初始密码 (至少4位)" class="auth-input" />
+            <input v-model="regForm.password" type="password" minlength="8" required placeholder="初始密码（至少 8 位）" class="auth-input" />
             <div v-if="acctError" class="auth-error">{{ acctError }}</div>
             <div class="modal-actions">
-              <button type="submit" class="btn-gold">创建新读者账号</button>
-              <button type="button" class="btn-secondary" @click="setAccountTab('profile')">返回</button>
+              <button type="submit" class="btn-gold" :disabled="acctActionBusy || acctCooldown > 0">
+                {{ acctCooldown > 0 ? `请等待 ${acctCooldown}s…` : acctActionBusy ? "正在创建…" : "创建新读者账号" }}
+              </button>
+              <button type="button" class="btn-secondary" :disabled="acctActionBusy" @click="setAccountTab('profile')">返回</button>
             </div>
           </form>
         </div>
@@ -366,13 +387,25 @@ import NovelHubView from "./components/NovelHubView.vue";
 import ReaderView from "./components/ReaderView.vue";
 import { syncWorkspace } from "./utils/syncStatus";
 import { soundEngine } from "./utils/soundEngine";
-import { IS_CLOUD_WEB, apiFetch, assetUrl, authApiFetch, novelApiFetch } from "./utils/urlBase";
+import {
+  IS_CLOUD_WEB,
+  apiFetch,
+  assetUrl,
+  authApiFetch,
+  novelApiFetch,
+  readCookie,
+  safeStorage,
+  writeSessionMarker
+} from "./utils/urlBase";
 
 const activeTab = ref("home");
 const tabHistory = ref(["home"]);
 let suppressTabPush = false;
 const isFullscreenReader = ref(false);
-const authRequired = ref(true);
+const booting = ref(true);
+const bootError = ref("");
+const bootRetrying = ref(false);
+const authRequired = ref(false);
 const registering = ref(false);
 const toastMsg = ref("");
 const seriesList = ref([]);
@@ -396,16 +429,22 @@ const connectionLabel = computed(() => {
   return health.is_cloud ? "云端书库已连接" : "本地书库已连接";
 });
 const currentUser = reactive({ username: "", role: "reader" });
-const isAdmin = computed(() => !authRequired.value && currentUser.username === "admin");
-const loginForm = reactive({ username: localStorage.getItem("novel_username") || "admin", password: "" });
+const sessionEpoch = ref(0);
+const isAdmin = computed(() => !authRequired.value && !bootError.value && (currentUser.username === "admin" || currentUser.role === "admin"));
+const loginForm = reactive({ username: safeStorage.get("novel_username") || "admin", password: "" });
 const loginBusy = ref(false);
 const loginError = ref("");
+const loginCooldown = ref(0);
+let loginCooldownTimer = null;
 
 // Unified Account Center Modal
 const showAccountModal = ref(false);
 const acctTab = ref("profile");
 const switchBusy = ref(false);
+const acctActionBusy = ref(false);
 const acctError = ref("");
+const acctCooldown = ref(0);
+let acctCooldownTimer = null;
 const switchForm = reactive({ username: "", password: "" });
 const pwdForm = reactive({ old_password: "", new_password: "" });
 const regForm = reactive({ username: "", password: "" });
@@ -444,6 +483,12 @@ const catalogNotice = computed(() => {
 function retryCatalog() {
   return Promise.all(requiredLists.value.map(k => k === "series" ? fetchSeries() : fetchNovels()));
 }
+function handleAuthRequired() {
+  isFullscreenReader.value = false;
+  authRequired.value = true;
+  sessionEpoch.value += 1;
+  resetCatalog();
+}
 function resetCatalog() {
   for (const k of ["series", "novels"]) { catalogSeq[k]++; catalogState[k] = "idle"; }
   seriesList.value = []; novelsList.value = [];
@@ -456,10 +501,43 @@ const selectedSeries = computed(() => {
 
 const unreadCount = computed(() => notifications.value.filter((n) => !n.is_read).length);
 
+function startCooldown(targetRef, seconds, assignTimer) {
+  const initial = Math.max(1, Math.min(600, Math.ceil(Number(seconds) || 30)));
+  targetRef.value = initial;
+  const id = setInterval(() => {
+    if (targetRef.value <= 1) {
+      targetRef.value = 0;
+      clearInterval(id);
+    } else {
+      targetRef.value -= 1;
+    }
+  }, 1000);
+  assignTimer(id);
+}
+
+function formatApiFailure(res, data, fallbackMsg, onRateLimited) {
+  if (res?.status === 429) {
+    const retrySec = Math.max(
+      1,
+      Number(res.headers?.get?.("Retry-After")) || Number(data?.retry_after) || 30
+    );
+    onRateLimited?.(retrySec);
+    return data?.error || data?.detail || `操作过于频繁，请在 ${retrySec} 秒后重试`;
+  }
+  if (res?.status === 503 && data?.code === "LOCAL_DB_UNAVAILABLE") {
+    return data?.detail || "本机数据库暂不可用，当前写操作已被保护性拦截，请稍后重试";
+  }
+  return data?.error || data?.detail || fallbackMsg;
+}
+
 async function goTab(tab) {
   if (tab === activeTab.value) return;
   if (activeTab.value === 'reader' && await comicReaderRef.value?.flushReadingProgress?.() === false) {
     showToast('阅读进度尚未同步。请在阅读器重试，或按返回选择不保存离开。');
+    return;
+  }
+  if (activeTab.value === 'novel' && await novelHubRef.value?.flushReadingProgress?.() === false) {
+    showToast('小说阅读进度尚未同步，请检查登录状态或网络后重试。');
     return;
   }
   activeTab.value = tab;
@@ -510,48 +588,90 @@ function closeAccountModal() {
 }
 
 async function applySessionData(data, fallbackUser) {
-  if (data.token) {
-    currentUser.username = data.username || fallbackUser;
-    currentUser.role = currentUser.username === "admin" ? "admin" : "reader";
-    localStorage.setItem("novel_token", data.token);
-    localStorage.setItem("novel_username", data.username || fallbackUser || "admin");
-    localStorage.removeItem("tmg_logged_out");
-    const maxAge = 7 * 24 * 60 * 60;
-    const secureFlag = window.location.protocol === "https:" ? "; Secure" : "";
-    document.cookie = `novel_token=${encodeURIComponent(data.token)}; path=/; max-age=${maxAge}; SameSite=Lax${secureFlag}`;
-    document.cookie = "tmg_logged_out=; path=/; max-age=0; SameSite=Lax";
+  const uname = data?.username || fallbackUser || "";
+  if (!uname && !data?.token) return;
+  sessionEpoch.value += 1;
+  currentUser.username = uname || "admin";
+  currentUser.role = data?.role || (currentUser.username === "admin" ? "admin" : "reader");
+  if (data?.token) {
+    safeStorage.set("novel_token", data.token);
   }
+  safeStorage.set("novel_username", currentUser.username);
+  safeStorage.remove("tmg_logged_out");
+  try {
+    if (typeof document !== "undefined") {
+      document.cookie = "tmg_logged_out=; path=/; max-age=0; SameSite=Lax";
+    }
+  } catch {}
+  const marker =
+    data?.session_marker ||
+    data?.tmg_sid ||
+    readCookie("tmg_sid") ||
+    (data?.token ? `${currentUser.username}:${String(data.token).slice(-12)}` : `${currentUser.username}:${Date.now()}`);
+  writeSessionMarker(marker);
 }
 
 async function fetchHealth() {
   try {
     const res = await apiFetch("/api/health");
     if (!res.ok) throw new Error("health unavailable");
-    Object.assign(health, await res.json());
+    const data = await res.json();
+    if (typeof data?.is_cloud === "boolean" && data.is_cloud !== IS_CLOUD_WEB) {
+      console.warn("[TangManGe] Runtime is_cloud differs from static IS_CLOUD_WEB:", data.is_cloud, IS_CLOUD_WEB);
+    }
+    Object.assign(health, data);
   } catch { Object.assign(health, { ok: false, local_db_healthy: false }); }
 }
 
-async function fetchAuthMe() {
+async function fetchAuthMe({ isBoot = false } = {}) {
   try {
     const res = await apiFetch("/api/auth/me");
     if (res.status === 401) {
       authRequired.value = true;
-      return;
+      bootError.value = "";
+      return "auth";
     }
-    if (res.ok) {
-      const data = await res.json();
-      if (data.username) {
-        currentUser.username = data.username;
-        currentUser.role = data.username === "admin" ? "admin" : "reader";
-        authRequired.value = false;
-        if (!isAdmin.value && activeTab.value === "studio") activeTab.value = "home";
-        localStorage.setItem("novel_username", data.username);
-      }
+    if (!res.ok) {
+      if (isBoot) bootError.value = "服务暂时不可用，请稍后重连";
+      return "error";
     }
-  } catch {}
+    const data = await res.json();
+    if (data.username) {
+      currentUser.username = data.username;
+      currentUser.role = data.role || (data.is_admin || data.username === "admin" ? "admin" : "reader");
+      authRequired.value = false;
+      bootError.value = "";
+      if (!isAdmin.value && activeTab.value === "studio") activeTab.value = "home";
+      safeStorage.set("novel_username", data.username);
+      const sid = data.session_marker || data.tmg_sid || readCookie("tmg_sid");
+      if (sid) writeSessionMarker(sid);
+      return "ok";
+    }
+    if (isBoot) authRequired.value = true;
+    return "auth";
+  } catch {
+    if (isBoot) bootError.value = "未能连接后台服务，请检查网络或服务状态";
+    return "offline";
+  }
+}
+
+async function retryBoot() {
+  if (bootRetrying.value) return;
+  bootRetrying.value = true;
+  try {
+    await fetchHealth();
+    const state = await fetchAuthMe({ isBoot: true });
+    if (state === "ok") {
+      await Promise.all([fetchSeries(), fetchNovels(), fetchNotifications()]);
+    }
+  } finally {
+    bootRetrying.value = false;
+    booting.value = false;
+  }
 }
 
 async function submitUnifiedLogin() {
+  if (loginBusy.value || loginCooldown.value > 0) return;
   loginError.value = "";
   loginBusy.value = true;
   try {
@@ -565,11 +685,15 @@ async function submitUnifiedLogin() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
-      loginError.value = data.error || data.detail || "账号或密码错误";
+      loginError.value = formatApiFailure(res, data, "账号或密码错误", (sec) => {
+        clearInterval(loginCooldownTimer);
+        startCooldown(loginCooldown, sec, (id) => { loginCooldownTimer = id; });
+      });
       return;
     }
     await applySessionData(data, loginForm.username);
     authRequired.value = false;
+    bootError.value = "";
     registering.value = false;
     loginForm.password = "";
     await Promise.all([fetchAuthMe(), fetchSeries(), fetchNovels(), fetchNotifications()]);
@@ -582,11 +706,11 @@ async function submitUnifiedLogin() {
 }
 
 async function submitSwitchAccount() {
-  if (switchBusy.value) return;
+  if (switchBusy.value || acctCooldown.value > 0) return;
   switchBusy.value = true;
   try {
     acctError.value = "";
-    await Promise.all([novelHubRef.value?.flushReadingProgress(), comicReaderRef.value?.flushReadingProgress?.()]);
+    await Promise.all([novelHubRef.value?.flushReadingProgress?.(), comicReaderRef.value?.flushReadingProgress?.()]);
     const res = await authApiFetch("login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -597,7 +721,10 @@ async function submitSwitchAccount() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
-      acctError.value = data.error || data.detail || "账号或密码错误";
+      acctError.value = formatApiFailure(res, data, "账号或密码错误", (sec) => {
+        clearInterval(acctCooldownTimer);
+        startCooldown(acctCooldown, sec, (id) => { acctCooldownTimer = id; });
+      });
       return;
     }
     activeTab.value = "home";
@@ -621,22 +748,30 @@ async function submitSwitchAccount() {
 }
 
 async function submitChangePassword() {
+  if (acctActionBusy.value) return;
   acctError.value = "";
-  const res = await authApiFetch("change_password", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(pwdForm)
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) {
-    acctError.value = data.error || data.detail || "修改密码失败";
-    return;
+  acctActionBusy.value = true;
+  try {
+    const res = await authApiFetch("change_password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pwdForm)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      acctError.value = formatApiFailure(res, data, "修改密码失败");
+      return;
+    }
+    pwdForm.old_password = "";
+    pwdForm.new_password = "";
+    showAccountModal.value = false;
+    showToast("密码修改成功，请重新登录");
+    await doLogout();
+  } catch {
+    acctError.value = "网络异常，请检查服务连接";
+  } finally {
+    acctActionBusy.value = false;
   }
-  pwdForm.old_password = "";
-  pwdForm.new_password = "";
-  showAccountModal.value = false;
-  showToast("密码修改成功，请重新登录");
-  await doLogout();
 }
 
 async function loadUsersList() {
@@ -650,35 +785,58 @@ async function loadUsersList() {
 }
 
 async function submitRegisterUser() {
+  if (acctActionBusy.value || acctCooldown.value > 0) return;
   acctError.value = "";
-  const res = await authApiFetch("register_user", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(regForm)
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) {
-    acctError.value = data.error || data.detail || "注册失败";
-    return;
+  acctActionBusy.value = true;
+  try {
+    const res = await authApiFetch("register_user", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(regForm)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      acctError.value = formatApiFailure(res, data, "注册失败", (sec) => {
+        clearInterval(acctCooldownTimer);
+        startCooldown(acctCooldown, sec, (id) => { acctCooldownTimer = id; });
+      });
+      return;
+    }
+    regForm.username = "";
+    regForm.password = "";
+    await loadUsersList();
+    showToast("新读者账号已写入统一数据库");
+  } catch {
+    acctError.value = "网络异常，请检查服务连接";
+  } finally {
+    acctActionBusy.value = false;
   }
-  regForm.username = "";
-  regForm.password = "";
-  await loadUsersList();
-  showToast("新读者账号已写入统一数据库");
 }
 
 async function doLogout() {
-  await Promise.all([novelHubRef.value?.flushReadingProgress(), comicReaderRef.value?.flushReadingProgress?.()]);
+  await Promise.all([novelHubRef.value?.flushReadingProgress?.(), comicReaderRef.value?.flushReadingProgress?.()]);
+  let serverCleared = false;
   try {
-    await authApiFetch("logout", { method: "POST" });
+    const res = await authApiFetch("logout", { method: "POST" });
+    serverCleared = res.ok;
   } catch {}
-  localStorage.removeItem("novel_token");
-  localStorage.setItem("tmg_logged_out", "1");
-  document.cookie = "novel_token=; path=/; max-age=0; SameSite=Lax";
-  document.cookie = "tmg_logged_out=1; path=/; max-age=604800; SameSite=Lax";
+  safeStorage.remove("novel_token");
+  writeSessionMarker("");
+  safeStorage.set("tmg_logged_out", "1");
+  try {
+    if (typeof document !== "undefined") {
+      document.cookie = "novel_token=; path=/; max-age=0; SameSite=Lax";
+      document.cookie = "tmg_sid=; path=/; max-age=0; SameSite=Lax";
+      document.cookie = "tmg_logged_out=1; path=/; max-age=604800; SameSite=Lax";
+    }
+  } catch {}
   showAccountModal.value = false;
   authRequired.value = true;
+  bootError.value = "";
+  isFullscreenReader.value = false;
+  sessionEpoch.value += 1;
   currentUser.username = "";
+  currentUser.role = "reader";
   activeTab.value = "home";
   novelNavTarget.bookId = "";
   novelNavTarget.chapterFile = "";
@@ -686,6 +844,9 @@ async function doLogout() {
   resetCatalog();
   notifications.value = [];
   popupNotice.value = null;
+  if (!serverCleared) {
+    showToast("已退出本地会话；由于网络未连通，服务端凭证将在联网后拦截失效");
+  }
 }
 
 async function fetchCatalog(key, path, apply) {
@@ -694,7 +855,7 @@ async function fetchCatalog(key, path, apply) {
   try {
     const res = await apiFetch(path);
     if (seq !== catalogSeq[key]) return;
-    if (res.status === 401) { authRequired.value = true; resetCatalog(); return; }
+    if (res.status === 401) { handleAuthRequired(); return; }
     if (!res.ok) throw new Error("catalog unavailable");
     const data = await res.json();
     if (seq !== catalogSeq[key]) return;
@@ -720,6 +881,27 @@ function updateResumePoint(point) {
   const series = seriesList.value.find(s => s.series_id === point?.series_id);
   if (series) Object.assign(series, { last_read_volume: point.volume_number, last_read_page: point.page_number, last_read_at: Date.now() / 1000 });
 }
+function updateNovelResumePoint(pos) {
+  if (!pos?.book_id || !pos?.chapter_file) return;
+  const novel = novelsList.value.find(n => n.book_id === pos.book_id);
+  if (!novel) return;
+  const nowSec = Date.now() / 1000;
+  const prevMap = novel.chapter_progress_map || {};
+  const prevChap = prevMap[pos.chapter_file] || {};
+  const pct = Math.max(Number(prevChap.read_percent) || 0, Number(pos.read_percent) || 0);
+  novel.last_read_chapter = pos.chapter_file;
+  novel.last_read_percent = pct;
+  novel.last_read_at = nowSec;
+  novel.chapter_progress_map = {
+    ...prevMap,
+    [pos.chapter_file]: {
+      ...prevChap,
+      ...pos,
+      read_percent: pct,
+      updated_at: nowSec
+    }
+  };
+}
 async function syncAll() {
   if (!isAdmin.value || syncBusy.value) return;
   syncBusy.value = true;
@@ -738,14 +920,24 @@ async function fetchNotifications() {
   if (!isAdmin.value) return;
   try {
     const res = await apiFetch("/api/notifications");
+    if (res.status === 401) { handleAuthRequired(); return; }
     if (!res.ok) return;
     const list = await res.json();
+    if (!Array.isArray(list)) return;
     notifications.value = list;
     const latestUnread = list.find((n) => !n.is_read);
     if (latestUnread && latestUnread.id > lastSeenNotifId) {
       lastSeenNotifId = latestUnread.id;
-      popupNotice.value = latestUnread;
-      soundEngine.playCompletionFanfare();
+      const inImmersiveReading =
+        activeTab.value === "reader" ||
+        isFullscreenReader.value ||
+        (activeTab.value === "novel" && Boolean(novelHubRef.value?.isReading?.()));
+      if (inImmersiveReading) {
+        showToast(`✦ ${latestUnread.title}`);
+      } else {
+        popupNotice.value = latestUnread;
+        soundEngine.playCompletionFanfare();
+      }
       fetchSeries();
       if (studioRef.value) studioRef.value.fetchState();
     }
@@ -799,35 +991,50 @@ async function removeFromShelf({ bookId, seriesId }) {
   if (result.length) showToast(result.every(v => v === true) ? "已移出书架，阅读记录保留。" : "收藏未全部更新，请刷新后重试。");
 }
 
+const deletingBusy = ref(false);
 async function handleDeleteNovel({ bookId, confirmTitle }) {
-  if (!bookId || !confirmTitle) return;
-  const res = await novelApiFetch("/delete_book", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ book_id: bookId, confirm_title: confirmTitle })
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.ok) {
-    await Promise.all([fetchNovels(), fetchSeries()]);
-    showToast(data.message || `《${bookId}》已移入回收站`);
-  } else {
-    showToast(data.detail || data.error || "删除小说失败");
+  if (!bookId || !confirmTitle || deletingBusy.value) return;
+  deletingBusy.value = true;
+  try {
+    const res = await novelApiFetch("/delete_book", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ book_id: bookId, confirm_title: confirmTitle })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      await Promise.all([fetchNovels(), fetchSeries()]);
+      showToast(data.message || `《${bookId}》已移入回收站`);
+    } else {
+      showToast(formatApiFailure(res, data, "删除小说失败"));
+    }
+  } catch {
+    showToast("网络异常，未能删除小说");
+  } finally {
+    deletingBusy.value = false;
   }
 }
 
 async function handleDeleteSeries({ seriesId, confirmTitle }) {
-  if (!seriesId || !confirmTitle) return;
-  const res = await apiFetch(`/api/series/${encodeURIComponent(seriesId)}/delete`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ confirm_title: confirmTitle })
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.ok) {
-    await Promise.all([fetchSeries(), fetchNovels()]);
-    showToast(data.message || "漫画剧集已移入回收站");
-  } else {
-    showToast(data.detail || data.error || "删除漫画失败");
+  if (!seriesId || !confirmTitle || deletingBusy.value) return;
+  deletingBusy.value = true;
+  try {
+    const res = await apiFetch(`/api/series/${encodeURIComponent(seriesId)}/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm_title: confirmTitle })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      await Promise.all([fetchSeries(), fetchNovels()]);
+      showToast(data.message || "漫画剧集已移入回收站");
+    } else {
+      showToast(formatApiFailure(res, data, "删除漫画失败"));
+    }
+  } catch {
+    showToast("网络异常，未能删除漫画");
+  } finally {
+    deletingBusy.value = false;
   }
 }
 
@@ -852,6 +1059,7 @@ function handleNotificationClick(n) {
 function dismissPopup() { popupNotice.value = null; }
 
 function onWindowMessage(e) {
+  if (typeof window !== "undefined" && e?.origin !== window.location.origin) return;
   if (isAdmin.value && e?.data?.type === "tmg-open-studio") {
     activeTab.value = "studio";
     fetchSeries().then(() => {
@@ -943,6 +1151,22 @@ function onOverlayEscape(event) {
   handleNativeBack();
 }
 
+function runScheduledPoll() {
+  if (authRequired.value || bootError.value || booting.value) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+  fetchNotifications();
+  if (activeTab.value === "studio" && studioRef.value) {
+    studioRef.value.fetchState();
+    fetchSeries();
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document !== "undefined" && !document.hidden) {
+    runScheduledPoll();
+  }
+}
+
 onMounted(async () => {
   window.__handleNativeBack = handleNativeBack;
   window.addEventListener("keydown", onOverlayEscape);
@@ -954,26 +1178,33 @@ onMounted(async () => {
     activeTab.value = qTab;
   }
   window.addEventListener("message", onWindowMessage);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
 
-  await Promise.all([fetchHealth(), fetchAuthMe()]);
-  if (!authRequired.value) await Promise.all([fetchSeries(), fetchNovels(), fetchNotifications()]);
+  try {
+    const [, authState] = await Promise.all([fetchHealth(), fetchAuthMe({ isBoot: true })]);
+    if (authState === "ok") {
+      await Promise.all([fetchSeries(), fetchNovels(), fetchNotifications()]);
+    }
+  } finally {
+    booting.value = false;
+  }
   if (qSeries && studioRef.value) {
     studioRef.value.selectSeries(qSeries);
   }
-  pollTimer = setInterval(() => {
-    if (authRequired.value) return;
-    fetchNotifications();
-    if (activeTab.value === "studio" && studioRef.value) {
-      studioRef.value.fetchState();
-      fetchSeries();
-    }
-  }, 4000);
+  pollTimer = setInterval(runScheduledPoll, 4000);
 });
 
 onBeforeUnmount(() => {
   clearInterval(pollTimer);
+  clearInterval(loginCooldownTimer);
+  clearInterval(acctCooldownTimer);
   window.removeEventListener("message", onWindowMessage);
   window.removeEventListener("keydown", onOverlayEscape);
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  }
   if (window.__handleNativeBack === handleNativeBack) delete window.__handleNativeBack;
 });
 </script>
@@ -1471,7 +1702,7 @@ onBeforeUnmount(() => {
   top: 66px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 999;
+  z-index: 2000;
   padding: 8px 18px;
   border-radius: 999px;
   background: rgba(24, 18, 12, 0.96);

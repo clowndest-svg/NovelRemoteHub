@@ -13,10 +13,10 @@
     <!-- Editing Mode -->
     <div v-if="editingChapter" class="tnr-editor-shell">
       <header class="tnr-editor-bar">
-        <button class="tnr-hud-btn" @click="editingChapter = false">‹ 返回阅读</button>
+        <button class="tnr-hud-btn" @click="handleBack">‹ 返回阅读</button>
         <div class="tnr-editor-title">{{ activeChapterTitle }}</div>
-        <button class="tnr-hud-btn gold" :disabled="savingChapter" @click="handleSaveEdit">
-          {{ savingChapter ? "保存中..." : "💾 保存正文" }}
+        <button class="tnr-hud-btn gold" :disabled="savingChapter || localSavingEdit" @click="handleSaveEdit">
+          {{ savingChapter || localSavingEdit ? "保存中..." : "💾 保存正文" }}
         </button>
       </header>
       <textarea v-model="draftContent" class="tnr-editor-textarea" placeholder="编辑章节正文..."></textarea>
@@ -34,6 +34,7 @@
         @pointermove="onPagedPointerMove"
         @pointerup="onPagedPointerUp"
         @pointercancel="onPagedPointerCancel"
+        @lostpointercapture="onPagedLostPointerCapture"
         @wheel.passive="onPagedWheel"
       >
         <div class="tnr-book-frame" :style="paperStyle">
@@ -397,12 +398,13 @@
           <div class="tnr-listen-card">
             <div class="tnr-listen-title">🎧 语音听书朗读</div>
             <div class="tnr-listen-row">
-              <button class="tnr-chip-btn active" @click="toggleTts">
-                {{ ttsPlaying ? "⏸ 暂停朗读" : "▶ 开始听书" }}
+              <button class="tnr-chip-btn" :class="{ active: ttsSupported }" :disabled="!ttsSupported" @click="toggleTts">
+                {{ !ttsSupported ? "当前环境不支持语音朗读" : ttsPlaying ? "⏸ 暂停朗读" : "▶ 开始听书" }}
               </button>
               <button v-if="ttsPlaying" class="tnr-chip-btn" @click="stopTts">停止</button>
             </div>
-            <div class="tnr-listen-row">
+            <p v-if="!ttsSupported" class="tnr-mini-lbl">系统 WebView 未内置语音合成引擎，可使用右侧自动阅读滚屏。</p>
+            <div v-else class="tnr-listen-row">
               <span class="tnr-mini-lbl">语速</span>
               <button
                 v-for="r in [0.9, 1.0, 1.25, 1.5, 2.0]"
@@ -474,6 +476,7 @@ import {
   Trash2
 } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { safeSessionStorage, safeStorage } from "../utils/urlBase.js";
 
 const PREFS_KEY = "tangmange_novel_reader_prefs_v1";
 
@@ -488,6 +491,7 @@ const props = defineProps({
   isAdmin: Boolean,
   chapterComicLink: { type: Object, default: null },
   fetchChapterContent: { type: Function, required: true },
+  saveChapterContent: { type: Function, default: null },
   savingChapter: { type: Boolean, default: false }
 });
 
@@ -517,7 +521,7 @@ function loadSavedPrefs() {
     autoScrollSpeed: 2
   };
   try {
-    const raw = localStorage.getItem(PREFS_KEY);
+    const raw = safeStorage.get(PREFS_KEY);
     if (raw) return { ...defaults, ...JSON.parse(raw) };
   } catch {}
   return defaults;
@@ -599,14 +603,70 @@ function restorePageProgress(offset) {
   currentPageIdx.value = index < 0 ? Math.max(0, pages.length - 1) : index;
 }
 
+function buildStreamChapterEntry(chapter, paragraphs) {
+  const paraLengths = paragraphs.map((p) => String(p || "").trim().length);
+  const prefixChars = new Array(paraLengths.length + 1);
+  prefixChars[0] = 0;
+  for (let i = 0; i < paraLengths.length; i++) {
+    prefixChars[i + 1] = prefixChars[i] + paraLengths[i];
+  }
+  return {
+    chapter,
+    paragraphs,
+    paraLengths,
+    prefixChars,
+    totalChars: prefixChars[paraLengths.length]
+  };
+}
+
+function findStreamEntry(chapter) {
+  return streamChapters.value.find((item) => item.chapter?.filename === chapter?.filename) || null;
+}
+
 function scrollArticle(chapter) {
   return [...(scrollStageRef.value?.querySelectorAll(".tnr-stream-chapter") || [])]
     .find(node => node.dataset.chapterFile === chapter?.filename);
 }
 
-function scrollOffsetAt(article, y) {
+function scrollOffsetAt(article, y, cachedEntry = null) {
+  const pNodes = article.querySelectorAll(".tnr-p");
+  const count = pNodes.length;
+  if (!count) return 0;
+
+  // Fast O(1) total lookup when precomputed paragraph prefix sums match DOM
+  if (!Number.isFinite(y)) {
+    if (cachedEntry && cachedEntry.paraLengths?.length === count) {
+      return cachedEntry.totalChars;
+    }
+    let sum = 0;
+    for (let i = 0; i < count; i++) sum += pNodes[i].textContent.trim().length;
+    return sum;
+  }
+
+  // O(log N) binary search over monotonic vertical paragraph boxes
+  if (cachedEntry && cachedEntry.paraLengths?.length === count) {
+    let lo = 0;
+    let hi = count - 1;
+    let hit = count;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const rect = pNodes[mid].getBoundingClientRect();
+      if (y < rect.bottom) {
+        hit = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    if (hit >= count) return cachedEntry.totalChars;
+    const hitRect = pNodes[hit].getBoundingClientRect();
+    const len = cachedEntry.paraLengths[hit];
+    const fraction = Math.max(0, Math.min(1, (y - hitRect.top) / Math.max(1, hitRect.height)));
+    return cachedEntry.prefixChars[hit] + Math.floor(len * fraction);
+  }
+
   let offset = 0;
-  for (const p of article.querySelectorAll(".tnr-p")) {
+  for (const p of pNodes) {
     const length = p.textContent.trim().length;
     const rect = p.getBoundingClientRect();
     if (y < rect.bottom) {
@@ -622,14 +682,16 @@ function queueScrollProgress() {
   const stage = scrollStageRef.value;
   const article = scrollArticle(activeChapter.value);
   if (!progressReady || !stage || !article || loadingChapter.value) return;
+  const entry = findStreamEntry(activeChapter.value);
   const rect = stage.getBoundingClientRect();
-  const total = scrollOffsetAt(article, Infinity);
+  const total = scrollOffsetAt(article, Infinity, entry);
   if (!total) return;
-  const offset = scrollOffsetAt(article, rect.top);
+  const offset = scrollOffsetAt(article, rect.top, entry);
+  const bottomOffset = scrollOffsetAt(article, rect.bottom, entry);
   if (pendingScrollPosition?.chapter_file !== activeChapter.value.filename) flushScrollProgress();
   pendingScrollPosition = {
     chapter_file: activeChapter.value.filename,
-    read_percent: Math.floor(scrollOffsetAt(article, rect.bottom) / total * 100),
+    read_percent: Math.min(100, Math.floor(bottomOffset / total * 100)),
     char_offset: offset,
     scroll_ratio: offset / total
   };
@@ -659,16 +721,25 @@ function restoreScrollProgress(chapter, offset) {
   });
 }
 const chapterCache = reactive(Object.create(null));
+const chapterRev = reactive(Object.create(null));
+const pagesSignatureMap = Object.create(null);
 const pendingChapters = new Map();
+
+function writeChapterCache(filename, content, audit = null) {
+  if (!filename || typeof content !== "string") return;
+  chapterCache[filename] = { content, audit };
+  chapterRev[filename] = (chapterRev[filename] || 0) + 1;
+  delete pagesSignatureMap[filename];
+}
+
 if (props.currentChapter?.filename && typeof props.initialContent === "string") {
-  chapterCache[props.currentChapter.filename] = {
-    content: props.initialContent,
-    audit: props.initialAudit || null
-  };
+  writeChapterCache(props.currentChapter.filename, props.initialContent, props.initialAudit || null);
 }
 
 const editingChapter = ref(false);
+const localSavingEdit = ref(false);
 const draftContent = ref(props.initialContent || "");
+let preEditCharOffset = 0;
 const showHud = ref(false);
 const activeDrawer = ref(""); // '' | 'settings' | 'toc' | 'listen'
 const showAuditPanel = ref(false);
@@ -677,9 +748,11 @@ const tocReversed = ref(false);
 
 // Pagination state (for 'curl' & 'slide')
 const pagedStageRef = ref(null);
+const viewportContentRef = ref(null);
 const measureBoxRef = ref(null);
 const tocListRef = ref(null);
 const stageSize = reactive({ width: 0, height: 0 });
+const contentBoxSize = reactive({ width: 0, height: 0 });
 const pagesMap = reactive({}); // { [filename]: Array<{ isFirstPage, chunks, startChar, endChar }> }
 const currentPageIdx = ref(0);
 const currentCharAnchor = ref(0);
@@ -721,10 +794,44 @@ let clockTimer = null;
 const ttsPlaying = ref(false);
 const ttsRate = ref(1.0);
 const ttsState = reactive({ filename: "", paraIdx: -1 });
+let ttsGen = 0;
 const autoScrollActive = ref(false);
 let autoTimer = null;
+let autoRaf = null;
+let autoLastTs = 0;
+let autoScrollCarry = 0;
+let streamScrollRaf = null;
+let turnTimer = null;
+let turnRaf = null;
+let turnGen = 0;
 let resizeObserver = null;
 let lastWheelTime = 0;
+
+function getSpeechSynth() {
+  if (typeof window !== "undefined" && window.speechSynthesis) return window.speechSynthesis;
+  if (typeof globalThis !== "undefined" && globalThis.speechSynthesis) return globalThis.speechSynthesis;
+  return null;
+}
+
+const ttsSupported = computed(() => {
+  return Boolean(getSpeechSynth() && typeof globalThis.SpeechSynthesisUtterance !== "undefined");
+});
+
+function cancelTurnAnimation() {
+  if (turnTimer !== null) {
+    clearTimeout(turnTimer);
+    turnTimer = null;
+  }
+  if (turnRaf !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(turnRaf);
+    turnRaf = null;
+  }
+  turnGen++;
+  isTransitionAnimating.value = false;
+  transitionDir.value = "";
+  sheetOffsetPx.value = 0;
+  peekTarget.value = null;
+}
 
 function formatClock() {
   const d = new Date();
@@ -763,11 +870,25 @@ const scrubTargetLabel = computed(() => {
 const isDesktopWide = computed(() => stageSize.width >= 820);
 const frameWidthPx = computed(() => {
   if (!stageSize.width) return 390;
-  return isDesktopWide.value ? Math.min(760, stageSize.width - 64) : stageSize.width;
+  return isDesktopWide.value ? Math.min(760, stageSize.width - 64) : Math.min(760, stageSize.width);
 });
 const padH = computed(() => (isDesktopWide.value ? 42 : 20));
-const padTop = computed(() => 44);
-const padBottom = computed(() => 34);
+const padTop = computed(() => (isDesktopWide.value ? 48 : 44));
+const padBottom = computed(() => (isDesktopWide.value ? 38 : 34));
+
+function resolvePaginationBox() {
+  const domW = contentBoxSize.width || viewportContentRef.value?.clientWidth || 0;
+  const domH = contentBoxSize.height || viewportContentRef.value?.clientHeight || 0;
+  if (domW > 0 && domH > 0) {
+    return { width: domW, height: domH, exactDom: true };
+  }
+  if (!stageSize.height) return null;
+  return {
+    width: Math.max(240, frameWidthPx.value - padH.value * 2),
+    height: Math.max(180, stageSize.height - padTop.value - padBottom.value - 4),
+    exactDom: false
+  };
+}
 
 const paperStyle = computed(() => ({
   maxWidth: "760px"
@@ -778,11 +899,15 @@ const contentTypographyStyle = computed(() => ({
   lineHeight: String(prefs.lineHeight)
 }));
 
-const measureBoxStyle = computed(() => ({
-  width: `${Math.max(240, frameWidthPx.value - padH.value * 2)}px`,
-  fontSize: `${prefs.fontSize}px`,
-  lineHeight: String(prefs.lineHeight)
-}));
+const measureBoxStyle = computed(() => {
+  const domW = contentBoxSize.width || viewportContentRef.value?.clientWidth || 0;
+  const w = domW > 0 ? domW : Math.max(240, frameWidthPx.value - padH.value * 2);
+  return {
+    width: `${w}px`,
+    fontSize: `${prefs.fontSize}px`,
+    lineHeight: String(prefs.lineHeight)
+  };
+});
 
 function splitParagraphs(text, ch = null) {
   const lines = String(text || "")
@@ -792,7 +917,10 @@ function splitParagraphs(text, ch = null) {
   if (lines.length > 0 && ch) {
     const titleNorm = chapterLabel(ch).replace(/[\s_:：·\-]/g, "");
     const firstNorm = lines[0].replace(/[\s_:：·\-]/g, "");
-    if (firstNorm === titleNorm || (titleNorm && firstNorm.startsWith(titleNorm) && lines[0].length <= 42)) {
+    if (
+      firstNorm === titleNorm ||
+      (titleNorm.length >= 3 && firstNorm.startsWith(titleNorm) && lines[0].length <= titleNorm.length + 24)
+    ) {
       lines.shift();
     }
   }
@@ -879,36 +1007,64 @@ async function ensureChapterLoaded(ch) {
   if (!pendingChapters.has(file)) {
     const pending = props.fetchChapterContent(ch).then((data) => {
       if (typeof data?.content !== "string") throw new Error("章节数据异常，请重试");
-      return chapterCache[file] = data;
+      writeChapterCache(file, data.content, data.audit ?? null);
+      return chapterCache[file];
     }).finally(() => pendingChapters.delete(file));
     pendingChapters.set(file, pending);
   }
   return pendingChapters.get(file);
 }
 
+function scheduleIdlePrepaginate(ch) {
+  // Never fall back to setTimeout here: chapterNavigation.test.js mocks setTimeout for fetch timeouts!
+  if (disposed || prefs.pageMode === "scroll" || typeof requestIdleCallback !== "function") return;
+  requestIdleCallback(() => {
+    if (!disposed && prefs.pageMode !== "scroll" && ch?.filename && chapterCache[ch.filename]) {
+      paginateChapter(ch);
+    }
+  });
+}
+
 function preloadNeighbors(idx) {
   const nextCh = props.chapters[idx + 1];
   const prevCh = props.chapters[idx - 1];
-  if (nextCh && !chapterCache[nextCh.filename]) {
-    ensureChapterLoaded(nextCh).catch(() => {});
+  if (nextCh) {
+    if (!chapterCache[nextCh.filename]) {
+      ensureChapterLoaded(nextCh).then(() => scheduleIdlePrepaginate(nextCh)).catch(() => {});
+    } else {
+      scheduleIdlePrepaginate(nextCh);
+    }
   }
-  if (prevCh && !chapterCache[prevCh.filename]) {
-    ensureChapterLoaded(prevCh).catch(() => {});
+  if (prevCh) {
+    if (!chapterCache[prevCh.filename]) {
+      ensureChapterLoaded(prevCh).then(() => scheduleIdlePrepaginate(prevCh)).catch(() => {});
+    } else {
+      scheduleIdlePrepaginate(prevCh);
+    }
   }
 }
 
 // Measure & paginate a loaded chapter into exact viewport-fitting pages
-function paginateChapter(ch) {
+function paginateChapter(ch, { force = false } = {}) {
   const fn = ch?.filename;
   const cached = fn ? chapterCache[fn] : null;
   const box = measureBoxRef.value;
-  if (!fn || !cached || !box || !stageSize.height) return [];
+  const boxMetrics = resolvePaginationBox();
+  if (!fn || !cached || !box || !boxMetrics) return [];
 
-  const maxH = Math.max(180, stageSize.height - padTop.value - padBottom.value - 6);
+  const sig = `${Math.round(boxMetrics.width)}x${Math.round(boxMetrics.height)}:${prefs.fontSize}:${prefs.lineHeight}:${prefs.fontFamily}:${chapterRev[fn] || 0}`;
+  if (!force && pagesMap[fn] && pagesSignatureMap[fn] === sig) {
+    return pagesMap[fn];
+  }
+  if (box.style && typeof box.style === "object") {
+    box.style.width = `${boxMetrics.width}px`;
+  }
+  const maxH = boxMetrics.height;
   const paragraphs = splitParagraphs(cached.content, ch);
   if (paragraphs.length === 0) {
     const empty = [{ isFirstPage: true, chunks: [{ text: "（本章暂无正文）", noIndent: false, paraIdx: 0 }], startChar: 0, endChar: 0 }];
     pagesMap[fn] = empty;
+    pagesSignatureMap[fn] = sig;
     return empty;
   }
 
@@ -989,6 +1145,7 @@ function paginateChapter(ch) {
   }
 
   pagesMap[fn] = pages;
+  pagesSignatureMap[fn] = sig;
   return pages;
 }
 
@@ -1019,19 +1176,53 @@ watch(
 
 watch([currentPageIdx, activeChapter], reportPageProgress, { flush: "post" });
 
-// Measure container size
+// Measure container size & sync real .tnr-page-content inner dimensions
 function updateStageMetrics() {
   if (!pagedStageRef.value) return;
   const rect = pagedStageRef.value.getBoundingClientRect();
+  const cW = viewportContentRef.value?.clientWidth || 0;
+  const cH = viewportContentRef.value?.clientHeight || 0;
+  let changed = false;
   if (rect.width > 0 && rect.height > 0) {
-    const changed = Math.abs(rect.width - stageSize.width) > 2 || Math.abs(rect.height - stageSize.height) > 2;
+    if (Math.abs(rect.width - stageSize.width) > 1 || Math.abs(rect.height - stageSize.height) > 1) {
+      changed = true;
+    }
     stageSize.width = rect.width;
     stageSize.height = rect.height;
-    if (changed) {
-      repaginateCurrentAndRestoreAnchor();
+  }
+  if (cW > 0 && cH > 0) {
+    if (Math.abs(cW - contentBoxSize.width) > 1 || Math.abs(cH - contentBoxSize.height) > 1) {
+      changed = true;
     }
+    contentBoxSize.width = cW;
+    contentBoxSize.height = cH;
+  }
+  if (changed) {
+    repaginateCurrentAndRestoreAnchor();
   }
 }
+
+function bindPagedStageObserver(el, oldEl = null) {
+  if (oldEl && resizeObserver) {
+    try { resizeObserver.unobserve(oldEl); } catch {}
+  }
+  if (!el) {
+    contentBoxSize.width = 0;
+    contentBoxSize.height = 0;
+    return;
+  }
+  updateStageMetrics();
+  if (!resizeObserver && typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(() => updateStageMetrics());
+  }
+  resizeObserver?.observe(el);
+}
+
+watch(
+  pagedStageRef,
+  (el, oldEl) => bindPagedStageObserver(el, oldEl),
+  { flush: "post" }
+);
 
 // Only prepare a swipe preview from local data. A slow fetch belongs to the
 // committed turn (pointerup), never to a gesture that may already be over.
@@ -1087,29 +1278,31 @@ async function animateTurn(direction) {
     return;
   }
 
+  const gen = ++turnGen;
   const fw = frameWidthPx.value;
   peekTarget.value = target;
   transitionDir.value = direction;
+  isTransitionAnimating.value = false;
+  sheetOffsetPx.value = direction === "next" ? 0 : -fw;
 
-  if (direction === "next") {
-    isTransitionAnimating.value = false;
-    sheetOffsetPx.value = 0;
-    await nextTick();
-    requestAnimationFrame(() => {
+  await nextTick();
+  if (disposed || gen !== turnGen) return;
+
+  if (typeof requestAnimationFrame === "function") {
+    turnRaf = requestAnimationFrame(() => {
+      turnRaf = null;
+      if (disposed || gen !== turnGen) return;
       isTransitionAnimating.value = true;
-      sheetOffsetPx.value = -fw;
+      sheetOffsetPx.value = direction === "next" ? -fw : 0;
     });
   } else {
-    isTransitionAnimating.value = false;
-    sheetOffsetPx.value = -fw;
-    await nextTick();
-    requestAnimationFrame(() => {
-      isTransitionAnimating.value = true;
-      sheetOffsetPx.value = 0;
-    });
+    isTransitionAnimating.value = true;
+    sheetOffsetPx.value = direction === "next" ? -fw : 0;
   }
 
-  setTimeout(() => {
+  turnTimer = setTimeout(() => {
+    turnTimer = null;
+    if (disposed || gen !== turnGen) return;
     const chChanged = target.chapter.filename !== activeChapter.value?.filename;
     commitActiveChapter(target.chapter);
     currentPageIdx.value = target.pageIndex;
@@ -1136,6 +1329,9 @@ async function onPagedPointerDown(e) {
   if (e.button !== undefined && e.button !== 0) return;
   if (activeDrawer.value) return;
   if (isTransitionAnimating.value || loadingChapter.value) return;
+  if (e.pointerId !== undefined) {
+    try { e.currentTarget?.setPointerCapture?.(e.pointerId); } catch {}
+  }
   dragState.active = true;
   dragState.pointerId = e.pointerId;
   dragState.startX = e.clientX;
@@ -1189,13 +1385,17 @@ async function onPagedPointerUp(e) {
     const commit = Math.abs(dx) > fw * 0.18 || velocity > 0.45;
     const dir = transitionDir.value;
     isTransitionAnimating.value = true;
+    const gen = ++turnGen;
     if (commit) {
       sheetOffsetPx.value = dir === "next" ? -fw : 0;
       const target = peekTarget.value;
-      setTimeout(() => {
+      turnTimer = setTimeout(() => {
+        turnTimer = null;
+        if (disposed || gen !== turnGen) return;
         const chChanged = target.chapter.filename !== activeChapter.value?.filename;
         commitActiveChapter(target.chapter);
         currentPageIdx.value = target.pageIndex;
+        currentCharAnchor.value = target.page?.startChar || 0;
         isTransitionAnimating.value = false;
         transitionDir.value = "";
         sheetOffsetPx.value = 0;
@@ -1206,7 +1406,9 @@ async function onPagedPointerUp(e) {
     } else {
       // Cancel & bounce back
       sheetOffsetPx.value = dir === "next" ? 0 : -fw;
-      setTimeout(() => {
+      turnTimer = setTimeout(() => {
+        turnTimer = null;
+        if (disposed || gen !== turnGen) return;
         isTransitionAnimating.value = false;
         transitionDir.value = "";
         sheetOffsetPx.value = 0;
@@ -1243,10 +1445,14 @@ async function onPagedPointerUp(e) {
 
 function onPagedPointerCancel() {
   dragState.active = false;
-  isTransitionAnimating.value = false;
-  transitionDir.value = "";
-  sheetOffsetPx.value = 0;
-  peekTarget.value = null;
+  cancelTurnAnimation();
+}
+
+function onPagedLostPointerCapture() {
+  // Normal pointerup releases capture automatically; only cancel when an active drag lost capture mid-gesture!
+  if (dragState.active) {
+    onPagedPointerCancel();
+  }
 }
 
 function onPagedWheel(e) {
@@ -1282,7 +1488,7 @@ async function initScrollStream(ch, offset = 0) {
   try {
     const loaded = await ensureChapterLoaded(ch);
     nextStreamFailed.value = prevStreamFailed.value = false;
-    streamChapters.value = [{ chapter: ch, paragraphs: splitParagraphs(loaded.content, ch) }];
+    streamChapters.value = [buildStreamChapterEntry(ch, splitParagraphs(loaded.content, ch))];
     await nextTick();
     scrollStageRef.value?.scrollTo({ top: 0, behavior: "instant" });
     // Also proactively append next chapter if current is short so scrolling is immediately rich
@@ -1308,7 +1514,7 @@ async function appendNextChapterToStream() {
   try {
     const loaded = await ensureChapterLoaded(nextCh);
     if (stream !== streamChapters.value || disposed) return false;
-    stream.push({ chapter: nextCh, paragraphs: splitParagraphs(loaded.content, nextCh) });
+    stream.push(buildStreamChapterEntry(nextCh, splitParagraphs(loaded.content, nextCh)));
     nextStreamFailed.value = false;
     preloadNeighbors(idx + 1);
     return true;
@@ -1337,7 +1543,7 @@ async function prependPrevChapterToStream() {
     const prevScrollTop = el ? el.scrollTop : 0;
     const loaded = await ensureChapterLoaded(prevCh);
     if (stream !== streamChapters.value || disposed) return;
-    stream.unshift({ chapter: prevCh, paragraphs: splitParagraphs(loaded.content, prevCh) });
+    stream.unshift(buildStreamChapterEntry(prevCh, splitParagraphs(loaded.content, prevCh)));
     prevStreamFailed.value = false;
     await nextTick();
     if (el) el.scrollTop = prevScrollTop + el.scrollHeight - prevScrollHeight;
@@ -1351,14 +1557,14 @@ async function prependPrevChapterToStream() {
   }
 }
 
-function onStreamScroll() {
+function processStreamScroll() {
+  streamScrollRaf = null;
   const el = scrollStageRef.value;
-  if (!el || loadingChapter.value) return;
+  if (!el || loadingChapter.value || disposed) return;
   const remain = el.scrollHeight - el.scrollTop - el.clientHeight;
   if (remain < 520 && hasNextStreamChapter.value && !nextStreamFailed.value) {
     appendNextChapterToStream();
   }
-  // Track which chapter dominates upper-middle viewport
   const midY = el.getBoundingClientRect().top + Math.min(220, el.clientHeight * 0.35);
   const articleEls = el.querySelectorAll(".tnr-stream-chapter");
   let visibleFn = "";
@@ -1377,6 +1583,16 @@ function onStreamScroll() {
     if (found) commitActiveChapter(found);
   }
   queueScrollProgress();
+}
+
+function onStreamScroll() {
+  if (typeof requestAnimationFrame !== "function") {
+    processStreamScroll();
+    return;
+  }
+  if (streamScrollRaf === null) {
+    streamScrollRaf = requestAnimationFrame(processStreamScroll);
+  }
 }
 
 function onScrollPointerDown(e) {
@@ -1400,13 +1616,14 @@ function onScrollPointerUp(e) {
 // Chapter Jump & Controls
 // ===========================================
 async function jumpToChapterByIndex(idx, closeOverlaysAfter = true) {
-  if (idx < 0 || idx >= props.chapters.length || loadingChapter.value || transitionDir.value) return;
+  if (idx < 0 || idx >= props.chapters.length || loadingChapter.value) return false;
+  if (transitionDir.value) cancelTurnAnimation();
   const ch = props.chapters[idx];
   flushScrollProgress();
   loadingChapter.value = true;
   try {
     await ensureChapterLoaded(ch);
-    if (disposed) return;
+    if (disposed) return false;
     const offset = props.chapterProgress[ch.filename]?.char_offset || 0;
     if (prefs.pageMode === "scroll") {
       await initScrollStream(ch, offset);
@@ -1419,7 +1636,7 @@ async function jumpToChapterByIndex(idx, closeOverlaysAfter = true) {
   } catch (error) {
     if (ttsPlaying.value) stopTts();
     showChapterLoadError(error);
-    return;
+    return false;
   } finally {
     loadingChapter.value = false;
   }
@@ -1429,6 +1646,7 @@ async function jumpToChapterByIndex(idx, closeOverlaysAfter = true) {
   if (ttsPlaying.value) {
     restartTtsForActiveChapter();
   }
+  return true;
 }
 
 async function selectChapterFromToc(ch) {
@@ -1437,11 +1655,12 @@ async function selectChapterFromToc(ch) {
 }
 
 async function switchPageMode(mode) {
-  if (prefs.pageMode === mode || loadingChapter.value || transitionDir.value) return;
+  if (prefs.pageMode === mode || loadingChapter.value) return;
+  if (transitionDir.value) cancelTurnAnimation();
   const article = scrollArticle(activeChapter.value);
   const stage = scrollStageRef.value;
   const offset = article && stage
-    ? scrollOffsetAt(article, stage.getBoundingClientRect().top)
+    ? scrollOffsetAt(article, stage.getBoundingClientRect().top, findStreamEntry(activeChapter.value))
     : currentPages.value[currentPageIdx.value]?.startChar || 0;
   flushScrollProgress();
   prefs.pageMode = mode;
@@ -1503,9 +1722,37 @@ function closeAllOverlays() {
 // ===========================================
 // Edit / Audit / Comic / Delete
 // ===========================================
+function draftStorageKey(ch) {
+  return `tmg_draft:${props.bookId || "book"}:${ch?.filename || ""}`;
+}
+
+watch(draftContent, (val) => {
+  if (!editingChapter.value || !activeChapter.value?.filename) return;
+  const saved = chapterCache[activeChapter.value.filename]?.content ?? "";
+  const key = draftStorageKey(activeChapter.value);
+  if (val === saved) safeSessionStorage.remove(key);
+  else safeSessionStorage.set(key, val);
+});
+
 async function enterEditMode() {
+  cancelTurnAnimation();
+  stopListenAndAuto();
+  const article = scrollArticle(activeChapter.value);
+  const stage = scrollStageRef.value;
+  preEditCharOffset =
+    prefs.pageMode === "scroll" && article && stage
+      ? scrollOffsetAt(article, stage.getBoundingClientRect().top, findStreamEntry(activeChapter.value))
+      : currentCharAnchor.value;
+
   const loaded = await ensureChapterLoaded(activeChapter.value);
-  draftContent.value = loaded?.content || props.initialContent || "";
+  const baseText = loaded?.content ?? props.initialContent ?? "";
+  const stashed = safeSessionStorage.get(draftStorageKey(activeChapter.value));
+  if (typeof stashed === "string" && stashed !== baseText) {
+    draftContent.value = stashed;
+    emit("toast", "已恢复上次未保存的编辑草稿");
+  } else {
+    draftContent.value = baseText;
+  }
   editingChapter.value = true;
   showHud.value = false;
   activeDrawer.value = "";
@@ -1513,20 +1760,76 @@ async function enterEditMode() {
 }
 
 async function handleSaveEdit() {
-  emit("save-chapter", { chapter: activeChapter.value, content: draftContent.value });
-  if (activeChapter.value?.filename) {
-    chapterCache[activeChapter.value.filename] = {
-      content: draftContent.value,
-      audit: activeAudit.value
-    };
-    if (prefs.pageMode === "scroll") {
-      await initScrollStream(activeChapter.value);
+  if (localSavingEdit.value || props.savingChapter) return;
+  const targetCh = activeChapter.value;
+  const targetFile = targetCh?.filename;
+  const nextText = draftContent.value;
+  const anchorToRestore = preEditCharOffset;
+  if (!targetFile) return;
+
+  localSavingEdit.value = true;
+  let returnedAudit;
+  try {
+    if (typeof props.saveChapterContent === "function") {
+      const res = await props.saveChapterContent({ chapter: targetCh, content: nextText });
+      if (res === false || res?.ok === false) {
+        return;
+      }
+      if (res && typeof res === "object" && "audit" in res) {
+        returnedAudit = res.audit;
+      }
     } else {
-      paginateChapter(activeChapter.value);
+      emit("save-chapter", { chapter: targetCh, content: nextText });
     }
+  } catch (err) {
+    emit("toast", err?.message || "章节保存失败，编辑草稿已保留在本地");
+    return;
+  } finally {
+    localSavingEdit.value = false;
   }
+
+  safeSessionStorage.remove(draftStorageKey(targetCh));
+  const auditVal = returnedAudit !== undefined ? returnedAudit : activeAudit.value;
+  writeChapterCache(targetFile, nextText, auditVal);
+
+  // Exit editing FIRST so v-else mounts measureBoxRef / viewportContentRef / scrollStageRef
   editingChapter.value = false;
   syncNativeHardware();
+  await nextTick();
+  if (disposed || activeChapter.value?.filename !== targetFile) return;
+
+  if (prefs.pageMode === "scroll") {
+    await initScrollStream(activeChapter.value, anchorToRestore);
+    queueScrollProgress();
+  } else {
+    updateStageMetrics();
+    paginateChapter(activeChapter.value, { force: true });
+    restorePageProgress(anchorToRestore);
+    reportPageProgress();
+  }
+}
+
+function applyChapterContent(filename, content, audit = undefined) {
+  if (!filename || typeof content !== "string") return false;
+  const prevAudit = chapterCache[filename]?.audit ?? null;
+  writeChapterCache(filename, content, audit !== undefined ? audit : prevAudit);
+  safeSessionStorage.remove(`tmg_draft:${props.bookId || "book"}:${filename}`);
+
+  // Update continuous stream in place without resetting scrollTop to 0
+  const idx = streamChapters.value.findIndex((item) => item.chapter?.filename === filename);
+  if (idx >= 0) {
+    const chObj = streamChapters.value[idx].chapter;
+    streamChapters.value.splice(idx, 1, buildStreamChapterEntry(chObj, splitParagraphs(content, chObj)));
+  }
+
+  if (editingChapter.value && activeChapter.value?.filename === filename) {
+    draftContent.value = content;
+    return true;
+  }
+  if (!editingChapter.value && activeChapter.value?.filename === filename && prefs.pageMode !== "scroll") {
+    repaginateCurrentAndRestoreAnchor();
+  }
+  return true;
 }
 
 async function openAuditPanel() {
@@ -1549,36 +1852,79 @@ function isTtsChunkActive(fn, pIdx) {
   return ttsPlaying.value && ttsState.filename === fn && ttsState.paraIdx === pIdx;
 }
 
+function resolveScrollStartPara() {
+  const stage = scrollStageRef.value;
+  const article = scrollArticle(activeChapter.value);
+  if (!stage || !article) return 0;
+  const topLine = stage.getBoundingClientRect().top + 42;
+  const pNodes = article.querySelectorAll(".tnr-p");
+  for (let i = 0; i < pNodes.length; i++) {
+    if (pNodes[i].getBoundingClientRect().bottom > topLine) return i;
+  }
+  return 0;
+}
+
+function scrollActiveTtsIntoView() {
+  if (prefs.pageMode !== "scroll" || !scrollStageRef.value) return;
+  nextTick(() => {
+    const activeEl = scrollStageRef.value?.querySelector?.(".tnr-p.tts-active");
+    activeEl?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  });
+}
+
 function toggleTts() {
   if (ttsPlaying.value) {
     stopTts();
     return;
   }
-  if (!window.speechSynthesis) {
-    emit("toast", "当前环境不支持语音合成朗读");
+  if (!ttsSupported.value) {
+    emit("toast", "当前环境未内置语音朗读引擎，可使用自动阅读滚屏");
     return;
   }
   stopAutoScroll();
   ttsPlaying.value = true;
-  const startPara = prefs.pageMode === "scroll" ? 0 : currentPages.value[currentPageIdx.value]?.chunks?.[0]?.paraIdx || 0;
+  const startPara =
+    prefs.pageMode === "scroll"
+      ? resolveScrollStartPara()
+      : currentPages.value[currentPageIdx.value]?.chunks?.[0]?.paraIdx || 0;
   speakParagraphFrom(activeChapter.value, startPara);
 }
 
 function restartTtsForActiveChapter() {
-  if (!window.speechSynthesis) return;
-  window.speechSynthesis.cancel();
+  const synth = getSpeechSynth();
+  if (!synth) return;
+  ttsGen++;
+  try { synth.cancel(); } catch {}
   speakParagraphFrom(activeChapter.value, 0);
 }
 
+async function advanceTtsToNextChapter(nextIdx) {
+  if (!ttsPlaying.value || disposed) return;
+  if (loadingChapter.value) {
+    stopTts();
+    emit("toast", "正在加载章节，朗读已暂停");
+    return;
+  }
+  const ok = await jumpToChapterByIndex(nextIdx, false);
+  if (!ok && ttsPlaying.value) {
+    stopTts();
+  }
+}
+
 function speakParagraphFrom(ch, pIdx) {
-  if (!ttsPlaying.value || !ch?.filename) return;
+  if (!ttsPlaying.value || !ch?.filename || disposed) return;
+  const synth = getSpeechSynth();
+  const UtterCtor = globalThis.SpeechSynthesisUtterance;
+  if (!synth || typeof UtterCtor !== "function") {
+    stopTts();
+    return;
+  }
   const loaded = chapterCache[ch.filename];
   const paras = splitParagraphs(loaded?.content || "", ch);
   if (pIdx >= paras.length) {
-    // Move to next chapter automatically!
     const idx = props.chapters.findIndex((c) => c.filename === ch.filename);
     if (idx >= 0 && idx < props.chapters.length - 1) {
-      jumpToChapterByIndex(idx + 1, false);
+      void advanceTtsToNextChapter(idx + 1);
     } else {
       stopTts();
       emit("toast", "全书朗读完毕");
@@ -1588,25 +1934,35 @@ function speakParagraphFrom(ch, pIdx) {
   ttsState.filename = ch.filename;
   ttsState.paraIdx = pIdx;
 
-  // Flip page automatically if paragraph lies on a later page in paged mode
   if (prefs.pageMode !== "scroll") {
     const targetPage = currentPages.value.findIndex((pg) => pg.chunks.some((ck) => ck.paraIdx === pIdx));
     if (targetPage >= 0 && targetPage !== currentPageIdx.value) {
       currentPageIdx.value = targetPage;
     }
+  } else {
+    scrollActiveTtsIntoView();
   }
 
-  const utter = new SpeechSynthesisUtterance(paras[pIdx]);
+  const gen = ++ttsGen;
+  const utter = new UtterCtor(paras[pIdx]);
   utter.lang = "zh-CN";
   utter.rate = ttsRate.value;
   utter.onend = () => {
-    if (ttsPlaying.value) speakParagraphFrom(ch, pIdx + 1);
+    if (disposed || !ttsPlaying.value || gen !== ttsGen) return;
+    speakParagraphFrom(ch, pIdx + 1);
   };
-  utter.onerror = () => {
+  utter.onerror = (ev) => {
+    if (gen !== ttsGen) return;
+    const code = String(ev?.error || "").toLowerCase();
+    if (code === "canceled" || code === "cancelled" || code === "interrupted") {
+      return;
+    }
     ttsPlaying.value = false;
+    ttsState.filename = "";
+    ttsState.paraIdx = -1;
   };
-  window.speechSynthesis.cancel();
-  window.speechSynthesis.speak(utter);
+  try { synth.cancel(); } catch {}
+  synth.speak(utter);
 }
 
 function setTtsRate(r) {
@@ -1617,12 +1973,44 @@ function setTtsRate(r) {
 }
 
 function stopTts() {
+  ttsGen++;
   ttsPlaying.value = false;
   ttsState.filename = "";
   ttsState.paraIdx = -1;
   try {
-    window.speechSynthesis?.cancel();
+    getSpeechSynth()?.cancel();
   } catch {}
+}
+
+function clearAutoScrollTimers() {
+  clearInterval(autoTimer);
+  autoTimer = null;
+  if (autoRaf !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(autoRaf);
+  }
+  autoRaf = null;
+  autoLastTs = 0;
+  autoScrollCarry = 0;
+}
+
+function stepSmoothAutoScroll(ts) {
+  autoRaf = null;
+  if (!autoScrollActive.value || prefs.pageMode !== "scroll" || disposed) return;
+  const el = scrollStageRef.value;
+  if (el) {
+    const dt = autoLastTs > 0 ? Math.min(80, Math.max(4, ts - autoLastTs)) : 16.67;
+    const pxPerSec = 18 + prefs.autoScrollSpeed * 22;
+    autoScrollCarry += (pxPerSec * dt) / 1000;
+    const wholePx = Math.trunc(autoScrollCarry);
+    if (wholePx >= 1) {
+      el.scrollTop += wholePx;
+      autoScrollCarry -= wholePx;
+    }
+  }
+  autoLastTs = ts;
+  if (typeof requestAnimationFrame === "function") {
+    autoRaf = requestAnimationFrame(stepSmoothAutoScroll);
+  }
 }
 
 function toggleAutoScroll() {
@@ -1637,13 +2025,16 @@ function toggleAutoScroll() {
 }
 
 function scheduleAutoScrollTick() {
-  clearInterval(autoTimer);
+  clearAutoScrollTimers();
   if (!autoScrollActive.value) return;
   if (prefs.pageMode === "scroll") {
-    autoTimer = setInterval(() => {
-      if (!scrollStageRef.value) return;
-      scrollStageRef.value.scrollTop += prefs.autoScrollSpeed * 1.1;
-    }, 32);
+    if (typeof requestAnimationFrame === "function") {
+      autoRaf = requestAnimationFrame(stepSmoothAutoScroll);
+    } else {
+      autoTimer = setInterval(() => {
+        if (scrollStageRef.value) scrollStageRef.value.scrollTop += prefs.autoScrollSpeed * 1.2;
+      }, 32);
+    }
   } else {
     const intervalMs = Math.max(2500, (7 - prefs.autoScrollSpeed) * 1800);
     autoTimer = setInterval(() => {
@@ -1654,7 +2045,7 @@ function scheduleAutoScrollTick() {
 
 function stopAutoScroll() {
   autoScrollActive.value = false;
-  clearInterval(autoTimer);
+  clearAutoScrollTimers();
 }
 
 function stopListenAndAuto() {
@@ -1741,36 +2132,18 @@ function syncNativeHardware() {
 watch(
   prefs,
   () => {
-    try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ ...prefs }));
-    } catch {}
+    safeStorage.set(PREFS_KEY, JSON.stringify({ ...prefs }));
     syncNativeHardware();
   },
   { deep: true }
 );
 
 watch(
-  () => props.initialContent,
-  (val) => {
-    if (!activeChapter.value?.filename || typeof val !== "string") return;
-    chapterCache[activeChapter.value.filename] = {
-      content: val,
-      audit: props.initialAudit || chapterCache[activeChapter.value.filename]?.audit || null
-    };
-    draftContent.value = val;
-    if (prefs.pageMode === "scroll") {
-      initScrollStream(activeChapter.value);
-    } else {
-      paginateChapter(activeChapter.value);
-    }
-  }
-);
-
-watch(
   () => props.initialAudit,
   (val) => {
-    if (activeChapter.value?.filename && chapterCache[activeChapter.value.filename]) {
-      chapterCache[activeChapter.value.filename].audit = val;
+    const firstFile = props.currentChapter?.filename;
+    if (firstFile && chapterCache[firstFile]) {
+      chapterCache[firstFile].audit = val;
     }
   }
 );
@@ -1779,6 +2152,11 @@ function handleBack() {
   if (editingChapter.value) {
     editingChapter.value = false;
     syncNativeHardware();
+    nextTick(() => {
+      if (!disposed && prefs.pageMode !== "scroll") {
+        updateStageMetrics();
+      }
+    });
     return true;
   }
   if (activeDrawer.value) {
@@ -1797,7 +2175,7 @@ function handleBack() {
   return true;
 }
 
-defineExpose({ handleBack, flushReadingProgress: flushScrollProgress });
+defineExpose({ handleBack, flushReadingProgress: flushScrollProgress, applyChapterContent });
 
 onMounted(async () => {
   clockTimer = setInterval(() => {
@@ -1815,8 +2193,10 @@ onMounted(async () => {
   await nextTick();
   if (pagedStageRef.value) {
     updateStageMetrics();
-    resizeObserver = new ResizeObserver(() => updateStageMetrics());
-    resizeObserver.observe(pagedStageRef.value);
+    if (!resizeObserver && typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => updateStageMetrics());
+    }
+    resizeObserver?.observe(pagedStageRef.value);
   }
   const offset = props.chapterProgress[activeChapter.value.filename]?.char_offset || 0;
   if (prefs.pageMode === "scroll") {
@@ -1834,12 +2214,18 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  cancelTurnAnimation();
+  if (streamScrollRaf !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(streamScrollRaf);
+    streamScrollRaf = null;
+  }
   flushScrollProgress();
   progressReady = false;
   window.removeEventListener("pagehide", flushScrollProgress);
   clearInterval(clockTimer);
   stopListenAndAuto();
   resizeObserver?.disconnect();
+  resizeObserver = null;
   window.removeEventListener("keydown", onRootKeyDown);
   if (window.__onNativeVolumeKey) delete window.__onNativeVolumeKey;
   try {
@@ -1956,14 +2342,14 @@ onBeforeUnmount(() => {
   inset: 0;
   display: flex;
   flex-direction: column;
-  padding: 44px 20px 34px;
+  padding: calc(44px + env(safe-area-inset-top, 0px)) 20px calc(34px + env(safe-area-inset-bottom, 0px));
   background: var(--tnr-paper);
   overflow: hidden;
 }
 
 @media (min-width: 820px) {
   .tnr-page-sheet {
-    padding: 48px 42px 38px;
+    padding: calc(48px + env(safe-area-inset-top, 0px)) 42px calc(38px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -2008,7 +2394,7 @@ onBeforeUnmount(() => {
 
 .tnr-micro-top {
   position: absolute;
-  top: 0;
+  top: env(safe-area-inset-top, 0px);
   left: 20px;
   right: 20px;
   height: 38px;
@@ -2040,7 +2426,7 @@ onBeforeUnmount(() => {
 
 .tnr-micro-bottom {
   position: absolute;
-  bottom: 0;
+  bottom: env(safe-area-inset-bottom, 0px);
   left: 20px;
   right: 20px;
   height: 30px;
@@ -2072,6 +2458,10 @@ onBeforeUnmount(() => {
   text-indent: 2em;
   text-align: justify;
   word-break: break-word;
+}
+.tnr-page-content .tnr-p:last-child,
+.tnr-measure-box :deep(.tnr-p:last-child) {
+  margin-bottom: 0;
 }
 .tnr-p.no-indent,
 .tnr-measure-box :deep(.tnr-p.no-indent) {
@@ -2113,7 +2503,7 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   overflow-y: auto;
-  scroll-behavior: smooth;
+  overflow-anchor: none;
   background: var(--tnr-paper);
   -webkit-overflow-scrolling: touch;
 }

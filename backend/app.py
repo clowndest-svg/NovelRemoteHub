@@ -2,6 +2,8 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import posixpath
 import re
 import sqlite3
 import subprocess
@@ -9,10 +11,12 @@ import threading
 import time
 from binascii import Error as Base64Error
 from contextlib import asynccontextmanager
+from http.cookies import SimpleCookie
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Optional
 
+import anyio
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -22,7 +26,7 @@ from pydantic import BaseModel, Field
 from backend import comic_agent
 from backend.comic_publication import (
     ACTIVE_EDITION, EDITION_DIR, IMAGE_FILE, MANIFEST, POLICY, edition_asset_is_public, edition_names,
-    file_digest, load_json, plain_path, verify_edition, write_json,
+    file_digest, legacy_policy_allows_file, load_json, plain_path, validate_uploaded_image, verify_edition, write_json,
 )
 from backend.comic_timeline import ASSET_FILE, MAX_ASSET_BYTES, validate_asset
 from backend.codex_creation import (
@@ -33,6 +37,7 @@ from backend.antigravity_bridge import start_workspace_watcher, stop_workspace_w
 from backend.cloud_db_sync import (
     SYNC_STATE,
     export_db_snapshot,
+    invalidate_db_health_cache,
     is_local_db_healthy,
     merge_db_snapshot,
     proxy_to_cloud_api,
@@ -41,6 +46,8 @@ from backend.cloud_db_sync import (
     sync_with_cloud,
 )
 from backend.novel_bridge import (
+    _read_text_cached,
+    _verify_session_signature,
     decode_session_username,
     ensure_local_admin_password_initialized,
     require_admin,
@@ -58,8 +65,10 @@ from backend.config import (
 )
 from backend.db import (
     LibraryItemNotFound,
+    SCAN_ERRORS,
     create_new_series,
     delete_comic_series_safe,
+    get_auth_state,
     get_db_summary,
     get_unified_user,
     get_user_novel_progress_map,
@@ -113,134 +122,340 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="唐漫阁 · 智笔云枢 统一平台", lifespan=lifespan)
 app.include_router(novel_router, prefix="/api")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get("COMIC_HUB_CORS_ORIGINS", "").split(",")
+    if origin.strip() and origin.strip() != "*"
+]
+if _CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_headers=["Content-Type", "X-Novel-Token", "X-Logged-Out"],
+    )
+
+_JSON_FILE_CACHE_LOCK = threading.Lock()
+_JSON_FILE_CACHE: dict[str, tuple[int, int, Any]] = {}
+_MAX_FAILOVER_BODY_BYTES = 1024 * 1024
+_PUBLIC_API_PATHS = frozenset({"/api/health", "/api/auth/login", "/api/auth/register", "/api/auth/logout"})
+_COMIC_ALLOWED_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".mp3", ".ogg"})
+
+
+def _read_json_cached(path: Path) -> Any:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    with _JSON_FILE_CACHE_LOCK:
+        cached = _JSON_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    with _JSON_FILE_CACHE_LOCK:
+        _JSON_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, data)
+    return data
 
 
 def _read_novel_auth_token() -> str:
     token_file = NOVEL_DATA_DIR / "auth_token"
     if token_file.exists():
-        return token_file.read_text(encoding="utf-8").strip()
+        return _read_text_cached(token_file)
     return ""
 
 
 def _validate_cloud_token(token: str) -> tuple[bool, str, str]:
     auth_token = _read_novel_auth_token()
-    if not auth_token or not isinstance(token, str) or len(token) > 1024:
+    if not auth_token or not isinstance(token, str) or not token or len(token) > 1024:
         return False, "", "reader"
     if hmac.compare_digest(token.encode(), auth_token.encode()):
         return True, "admin", "admin"
-    parts = token.split(".")
-    if len(parts) not in (4, 5) or parts[0] != "session":
+    verified = _verify_session_signature(token, auth_token)
+    if verified is None:
         return False, "", "reader"
-    try:
-        if int(parts[1]) <= time.time():
-            return False, "", "reader"
-    except ValueError:
-        return False, "", "reader"
-    payload = ".".join(parts[:-1])
-    expected = hmac.new(auth_token.encode(), payload.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(parts[-1].encode(), expected.encode()):
+    username, nonce, _ = verified
+
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    user, db_revoked = get_auth_state(username, token_hash)
+    if db_revoked:
         return False, "", "reader"
 
-    username = "admin" if len(parts) == 4 else decode_session_username(parts[2])
-    nonce = None if len(parts) == 4 else parts[3]
+    ver = 0
+    if nonce and re.match(r"^v\d+~", nonce):
+        ver = int(nonce[1:].split("~", 1)[0])
 
-    # Prefer unified SQLite users table; fallback to auth_users.json
-    user = get_unified_user(username)
     role = "admin" if username == "admin" else "reader"
     if user:
-        ver = 0
-        if nonce and re.match(r"^v\d+~", nonce):
-            ver = int(nonce[1:].split("~", 1)[0])
         if ver != int(user.get("session_version", 0) or 0):
             return False, "", "reader"
-        role = user.get("role", role)
+        role = "admin" if username == "admin" else user.get("role", role)
     else:
         users_file = NOVEL_DATA_DIR / "auth_users.json"
-        if users_file.exists():
-            try:
-                users = json.loads(users_file.read_text(encoding="utf-8")).get("users", {})
-                u_json = users.get(username)
-                if not u_json:
-                    return False, "", "reader"
-                ver = 0
-                if nonce and re.match(r"^v\d+~", nonce):
-                    ver = int(nonce[1:].split("~", 1)[0])
-                if ver != u_json.get("session_version", 0):
-                    return False, "", "reader"
-                role = u_json.get("role", role)
-            except Exception:
-                return False, "", "reader"
+        doc = _read_json_cached(users_file) if users_file.exists() else None
+        users = doc.get("users") if isinstance(doc, dict) else None
+        u_json = users.get(username) if isinstance(users, dict) else None
+        if not isinstance(u_json, dict):
+            # Fail closed: unknown/deleted user must never be accepted even if auth_users.json is absent.
+            return False, "", "reader"
+        if ver != int(u_json.get("session_version", 0) or 0):
+            return False, "", "reader"
+        role = "admin" if username == "admin" else u_json.get("role", role)
 
-    if is_session_revoked(token):
-        return False, "", "reader"
     revoked_file = NOVEL_DATA_DIR / "revoked_sessions.json"
     if revoked_file.exists():
-        try:
-            revoked = json.loads(revoked_file.read_text(encoding="utf-8"))
-            if hashlib.sha256(token.encode()).hexdigest() in revoked:
-                return False, "", "reader"
-        except Exception:
-            pass
+        revoked = _read_json_cached(revoked_file)
+        if isinstance(revoked, dict) and token_hash in revoked:
+            return False, "", "reader"
     return True, username, role
 
 
-@app.middleware("http")
-async def cloud_shared_auth_middleware(request: Request, call_next):
-    path = request.url.path
-    public_api_paths = {"/api/health", "/api/auth/login", "/api/auth/register", "/api/auth/logout"}
-    token = request.headers.get("X-Novel-Token", "").strip() or request.cookies.get("novel_token", "").strip()
+def _allowed_hosts() -> set[str]:
+    if IS_CLOUD:
+        allowed = {
+            "scientificexploration.art",
+            "www.scientificexploration.art",
+            "127.0.0.1",
+            "172.17.0.1",
+            "::1",
+        }
+    else:
+        allowed = {"127.0.0.1", "localhost", "::1"}
+    extra = os.environ.get("COMIC_HUB_ALLOWED_HOSTS", "")
+    for item in extra.split(","):
+        host = item.strip().lower()
+        if host:
+            allowed.add(host)
+    return allowed
 
-    if not IS_CLOUD and path.startswith("/api/") and path not in {"/api/health", "/api/sync/db-now"}:
-        if not is_local_db_healthy():
-            if path.startswith("/api/creation/"):
-                return JSONResponse(status_code=503, content={"detail": "本机数据库不可用，桌面创作不会转发至云端"})
-            SYNC_STATE["db_mode"] = "cloud_failover"
-            body = await request.body() if request.method in ("POST", "PUT", "DELETE") else None
-            try:
-                status, headers, raw = proxy_to_cloud_api(
-                    path, request.method, request.url.query, dict(request.headers), body
-                )
-                return Response(content=raw, status_code=status, headers=headers)
-            except Exception:
-                return JSONResponse(status_code=503, content={"detail": "本地与云端数据库均不可用"})
 
-    if (path.startswith("/api/") and path not in public_api_paths) or path.startswith("/comics/"):
-        validate = _validate_cloud_token if IS_CLOUD else validate_token_for_local
-        ok, username, _ = validate(token)
-        if not ok:
-            return JSONResponse(status_code=401, content={"detail": "请先登录统一通行证"})
-        request.state.username = username
-        request.state.role = "admin" if username == "admin" else "reader"
+def _extract_hostname(raw_host: str) -> str:
+    host = raw_host.strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end > 1 else ""
+    return host.split(":", 1)[0]
 
-    if path.startswith("/comics/"):
-        parts = path.split("/")[2:]
-        if len(parts) >= 3 and EDITION_DIR.fullmatch(parts[2]):
-            if (len(parts) != 4 or not all(re.fullmatch(r"[\w-]+", part) for part in parts[:2])
-                    or not edition_asset_is_public(COMICS_DIR / parts[0] / parts[1], parts[2], parts[3])):
-                return JSONResponse(status_code=404, content={"detail": "动态素材尚未发布"})
 
+def _parse_cookie_value(cookie_header: str, name: str) -> str:
+    if not cookie_header:
+        return ""
+    jar = SimpleCookie()
     try:
-        return await call_next(request)
-    except sqlite3.Error:
-        if not IS_CLOUD and path.startswith("/api/creation/"):
-            return JSONResponse(status_code=503, content={"detail": "本地数据库异常，请刷新确认候选状态；桌面操作不会在云端重放"})
-        if not IS_CLOUD and path.startswith("/api/"):
-            SYNC_STATE["db_mode"] = "cloud_failover"
-            body_bytes = await request.body() if request.method in ("POST", "PUT", "DELETE") else None
-            try:
-                st, hdrs, raw = proxy_to_cloud_api(
-                    path, request.method, request.url.query, dict(request.headers), body_bytes
+        jar.load(cookie_header)
+    except Exception:
+        return ""
+    morsel = jar.get(name)
+    return morsel.value.strip() if morsel is not None else ""
+
+
+def _is_failover_allowed(method: str, path: str) -> bool:
+    if not path.startswith("/api/"):
+        return False
+    if path in ("/api/health",) or path.startswith(("/api/sync/", "/api/creation/", "/api/auth/")):
+        return False
+    if method in ("GET", "HEAD"):
+        return True
+    if method == "POST" and path in ("/api/progress", "/api/novel/progress", "/api/novels/progress"):
+        return True
+    if method == "DELETE" and (
+        path.startswith("/api/bookshelf/")
+        or (path.startswith("/api/novels/") and path.endswith("/bookshelf"))
+    ):
+        return True
+    return False
+
+
+async def _send_json(send, status: int, content: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+    resp = JSONResponse(status_code=status, content=content, headers=extra_headers)
+    await resp({"type": "http"}, None, send)
+
+
+async def _send_raw(send, status: int, headers: dict[str, str], body: bytes) -> None:
+    resp = Response(content=body, status_code=status, headers=headers)
+    await resp({"type": "http"}, None, send)
+
+
+async def _read_bounded_body(receive, max_bytes: int) -> tuple[Optional[bytes], list[dict[str, Any]]]:
+    """Read request body up to max_bytes. Returns (bytes_or_None_if_overflow, raw_chunks_for_replay)."""
+    chunks: list[dict[str, Any]] = []
+    buf = bytearray()
+    total = 0
+    while True:
+        message = await receive()
+        chunks.append(message)
+        if message["type"] == "http.request":
+            part = message.get("body", b"")
+            total += len(part)
+            if total > max_bytes:
+                return None, chunks
+            buf.extend(part)
+            if not message.get("more_body", False):
+                return bytes(buf), chunks
+        elif message["type"] == "http.disconnect":
+            return bytes(buf), chunks
+
+
+class UnifiedSecurityAndFailoverMiddleware:
+    """Pure ASGI middleware: Host validation, non-blocking auth, X-Logged-Out, and safe buffered failover."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        headers: dict[str, str] = {}
+        raw_host: Optional[str] = None
+        for k, v in scope.get("headers") or ():
+            kl = k.decode("latin1").lower()
+            val = v.decode("latin1")
+            if kl == "host":
+                raw_host = val
+            if kl == "cookie" and "cookie" in headers:
+                headers["cookie"] = headers["cookie"] + "; " + val
+            else:
+                headers[kl] = val
+
+        # 1. Host header check (allow missing Host for offline ASGI tests; block arbitrary Host / DNS rebinding)
+        if raw_host is not None:
+            hostname = _extract_hostname(raw_host)
+            if not hostname or hostname not in _allowed_hosts():
+                await _send_json(send, 400, {"detail": "Invalid Host header"})
+                return
+
+        path = scope.get("path") or "/"
+        method = (scope.get("method") or "GET").upper()
+        query_str = (scope.get("query_string") or b"").decode("latin1")
+        is_cloud = IS_CLOUD
+
+        header_token = headers.get("x-novel-token", "").strip()
+        logged_out_hdr = headers.get("x-logged-out", "").strip() == "1"
+        cookie_token = _parse_cookie_value(headers.get("cookie", ""), "novel_token")
+        if header_token:
+            token = header_token
+        elif logged_out_hdr:
+            token = ""
+        else:
+            token = cookie_token
+
+        # 2. Desktop local DB pre-check & strict allowlist cloud failover (off event loop)
+        if not is_cloud and path.startswith("/api/") and path not in {"/api/health", "/api/sync/db-now"}:
+            healthy = await anyio.to_thread.run_sync(is_local_db_healthy)
+            if not healthy:
+                if path.startswith("/api/creation/"):
+                    await _send_json(
+                        send,
+                        503,
+                        {"code": "LOCAL_DB_UNAVAILABLE", "detail": "本机数据库不可用，桌面创作不会转发至云端"},
+                    )
+                    return
+                if not _is_failover_allowed(method, path):
+                    await _send_json(
+                        send,
+                        503,
+                        {"code": "LOCAL_DB_UNAVAILABLE", "detail": "本机数据库不可用，为防数据不一致，当前写操作未转发至云端"},
+                    )
+                    return
+                SYNC_STATE["db_mode"] = "cloud_failover"
+                body_bytes: Optional[bytes] = None
+                if method in ("POST", "PUT", "DELETE"):
+                    body_bytes, _ = await _read_bounded_body(receive, _MAX_FAILOVER_BODY_BYTES)
+                    if body_bytes is None:
+                        await _send_json(send, 413, {"detail": "请求体超过故障转移转发大小限制"})
+                        return
+                try:
+                    status, hdrs, raw = await anyio.to_thread.run_sync(
+                        proxy_to_cloud_api, path, method, query_str, headers, body_bytes
+                    )
+                    await _send_raw(send, status, hdrs, raw)
+                except Exception:
+                    await _send_json(send, 503, {"code": "LOCAL_DB_UNAVAILABLE", "detail": "本地与云端数据库均不可用"})
+                return
+
+        # 3. Unified authentication (dynamically resolves app.* to preserve test mocks, runs in worker thread)
+        if (path.startswith("/api/") and path not in _PUBLIC_API_PATHS) or path.startswith("/comics/"):
+            validate = _validate_cloud_token if is_cloud else validate_token_for_local
+            ok, username, _ = await anyio.to_thread.run_sync(validate, token)
+            if not ok:
+                await _send_json(send, 401, {"detail": "请先登录统一通行证"})
+                return
+            state = scope.setdefault("state", {})
+            state["username"] = username
+            state["role"] = "admin" if username == "admin" else "reader"
+
+        # 4. Pre-buffer body ONLY for allowlisted desktop failover writes so sqlite3.Error replay never raises Stream consumed
+        failover_eligible = (not is_cloud) and _is_failover_allowed(method, path)
+        buffered_body: Optional[bytes] = None
+        inner_receive = receive
+        if failover_eligible and method in ("POST", "PUT", "DELETE"):
+            buffered_body, pre_chunks = await _read_bounded_body(receive, _MAX_FAILOVER_BODY_BYTES)
+            chunk_idx = 0
+
+            async def replay_receive():
+                nonlocal chunk_idx
+                if chunk_idx < len(pre_chunks):
+                    msg = pre_chunks[chunk_idx]
+                    chunk_idx += 1
+                    return msg
+                return await receive()
+
+            inner_receive = replay_receive
+
+        response_started = False
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.asgi_app(scope, inner_receive, send_wrapper)
+        except sqlite3.Error as exc:
+            invalidate_db_health_cache()
+            if response_started:
+                raise
+            if not is_cloud and path.startswith("/api/creation/"):
+                await _send_json(
+                    send,
+                    503,
+                    {"code": "LOCAL_DB_UNAVAILABLE", "detail": "本地数据库异常，请刷新确认候选状态；桌面操作不会在云端重放"},
                 )
-                return Response(content=raw, status_code=st, headers=hdrs)
-            except Exception as exc:
-                return JSONResponse(status_code=503, content={"detail": f"数据库异常且云端兜底失败: {exc}"})
-        raise
+                return
+            if not is_cloud and path.startswith("/api/"):
+                if failover_eligible and (method not in ("POST", "PUT", "DELETE") or buffered_body is not None):
+                    SYNC_STATE["db_mode"] = "cloud_failover"
+                    try:
+                        st, hdrs, raw = await anyio.to_thread.run_sync(
+                            proxy_to_cloud_api, path, method, query_str, headers, buffered_body
+                        )
+                        await _send_raw(send, st, hdrs, raw)
+                    except Exception as proxy_exc:
+                        await _send_json(
+                            send,
+                            503,
+                            {"code": "LOCAL_DB_UNAVAILABLE", "detail": f"数据库异常且云端兜底失败: {proxy_exc}"},
+                        )
+                    return
+                await _send_json(
+                    send,
+                    503,
+                    {"code": "LOCAL_DB_UNAVAILABLE", "detail": "本地数据库异常，为防数据不一致，当前写操作未转发至云端"},
+                )
+                return
+            raise
+
+
+app.add_middleware(UnifiedSecurityAndFailoverMiddleware)
 
 
 @app.exception_handler(LibraryItemNotFound)
@@ -347,14 +562,22 @@ def _accept_sync_file(target: Path, raw: bytes) -> bool:
             raise ValueError("已封存动态版本不可覆盖")
         return False
     target.parent.mkdir(parents=True, exist_ok=True)
-    if ASSET_FILE.fullmatch(target.name) and len(raw) > MAX_ASSET_BYTES:
+    is_asset = bool(ASSET_FILE.fullmatch(target.name))
+    is_image = bool(IMAGE_FILE.fullmatch(target.name) or target.name in {"cover.png", "cover.webp"})
+    if is_asset and len(raw) > MAX_ASSET_BYTES:
         raise ValueError("动态素材超过上传大小限制")
+    if is_image and len(raw) > 16 * 1024 * 1024:
+        raise ValueError("图片文件超过 16 MiB 上传大小限制")
+    if not is_asset and not is_image and len(raw) > 2 * 1024 * 1024:
+        raise ValueError("元数据文件超过 2 MiB 上传大小限制")
     with NamedTemporaryFile(dir=target.parent, prefix=".upload-", suffix=target.suffix, delete=False) as out:
         temp = Path(out.name)
         out.write(raw)
     try:
-        if ASSET_FILE.fullmatch(target.name):
+        if is_asset:
             validate_asset(temp)
+        elif is_image:
+            validate_uploaded_image(temp)
         temp.replace(target)
         if edition and target.name == MANIFEST:
             try:
@@ -368,25 +591,50 @@ def _accept_sync_file(target: Path, raw: bytes) -> bool:
     return not edition
 
 
+def _is_request_admin(request: Request) -> bool:
+    header_token = request.headers.get("X-Novel-Token", "").strip()
+    logged_out_hdr = request.headers.get("X-Logged-Out", "").strip() == "1"
+    cookie_token = request.cookies.get("novel_token", "").strip()
+    token = header_token if header_token else ("" if logged_out_hdr else cookie_token)
+    if not token:
+        return False
+    validate = _validate_cloud_token if IS_CLOUD else validate_token_for_local
+    try:
+        ok, username, _ = validate(token)
+        return bool(ok and username == "admin")
+    except Exception:
+        return False
+
+
 @app.get("/api/health")
-def api_health() -> dict[str, Any]:
+def api_health(request: Request) -> dict[str, Any]:
+    healthy = is_local_db_healthy()
+    base = {
+        "ok": True,
+        "redis_mode": redis_mgr.mode,
+        "is_cloud": IS_CLOUD,
+        "local_db_healthy": healthy,
+        "db_mode": SYNC_STATE.get("db_mode", "cloud_primary" if IS_CLOUD else "local_primary"),
+    }
+    if not _is_request_admin(request):
+        return base
     try:
         db_info = get_db_summary()
         healthy = True
     except Exception as exc:
         db_info = {"error": str(exc)}
         healthy = False
-    return {
-        "ok": True,
-        "redis_mode": redis_mgr.mode,
-        "is_cloud": IS_CLOUD,
-        "local_db_healthy": healthy,
-        "db_mode": SYNC_STATE.get("db_mode", "cloud_primary" if IS_CLOUD else "local_primary"),
-        "db_sync": dict(SYNC_STATE),
-        "workspace_root": str(WORKSPACE_ROOT),
-        "app_root": str(APP_ROOT),
-        "db": db_info,
-    }
+    base["local_db_healthy"] = healthy
+    base.update(
+        {
+            "db_sync": dict(SYNC_STATE),
+            "workspace_root": str(WORKSPACE_ROOT),
+            "app_root": str(APP_ROOT),
+            "db": db_info,
+            "scan_errors": dict(SCAN_ERRORS),
+        }
+    )
+    return base
 
 
 @app.get("/api/sync/db-snapshot")
@@ -406,9 +654,10 @@ def api_sync_db_push(payload: dict[str, Any], request: Request) -> dict[str, Any
 def api_sync_db_now(request: Request) -> dict[str, Any]:
     require_admin(request)
     if not IS_CLOUD and is_local_db_healthy():
-        from backend.comic_sync_bridge import sync_dynamic_editions_to_cloud
+        from backend.comic_sync_bridge import sync_all_series_to_cloud
         try:
-            sync_dynamic_editions_to_cloud()
+            if not sync_all_series_to_cloud():
+                return {"ok": False, "busy": True, "error": "已有同步任务正在进行中"}
         except (OSError, ValueError, RuntimeError) as exc:
             return {"ok": False, "error": f"漫画版本尚未同步：{exc}"}
     tok = request.headers.get("X-Novel-Token", "").strip() or request.cookies.get("novel_token", "").strip()
@@ -474,7 +723,7 @@ def api_sync_upload_file(req: SyncUploadFileReq, request: Request) -> dict[str, 
     try:
         with _SYNC_UPLOAD_LOCK:
             if _accept_sync_file(target, raw_bytes):
-                sync_workspace_comics()
+                sync_workspace_comics(force=True)
     except (ValueError, OSError, TypeError, KeyError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "rel_path": clean_rel, "bytes": len(raw_bytes)}
@@ -573,8 +822,9 @@ def api_open_chatgpt(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/series/{series_id}/volumes/{volume_number}")
-def api_volume_pages(series_id: str, volume_number: int, response: Response) -> dict[str, Any]:
-    data = get_volume_pages(series_id, volume_number)
+def api_volume_pages(series_id: str, volume_number: int, request: Request, response: Response) -> dict[str, Any]:
+    is_admin = getattr(request.state, "username", "") == "admin"
+    data = get_volume_pages(series_id, volume_number, is_admin=is_admin)
     if not data["volume"]:
         raise HTTPException(status_code=404, detail="未找到该卷漫画")
     response.headers["Cache-Control"] = "private, no-store"
@@ -708,7 +958,7 @@ def api_creation_publish(series_id: str, volume: int, req: PublishReq, request: 
 @app.post("/api/creation/sync")
 def api_creation_sync(request: Request) -> dict[str, Any]:
     require_admin(request)
-    sync_workspace_comics()
+    sync_workspace_comics(force=True)
     return {"ok": True}
 
 
@@ -751,20 +1001,145 @@ def api_read_notification(notification_id: int, request: Request) -> dict[str, A
     return {"ok": True}
 
 
-# Serve comic pages strictly from JuQingChuangZuo/comics
-app.mount("/comics", StaticFiles(directory=str(COMICS_DIR)), name="comics")
+class ComicStaticFiles(StaticFiles):
+    """Serve comic artwork strictly after normalizing paths and enforcing edition/policy/extension gates."""
+
+    async def get_response(self, path: str, scope) -> Response:
+        norm = posixpath.normpath("/" + path.replace("\\", "/")).lstrip("/")
+        if not norm or norm == ".":
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        parts = [p for p in norm.split("/") if p]
+        if not parts or any(p.startswith(".") or p == ".." for p in parts):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        ext = Path(parts[-1]).suffix.lower()
+        if ext not in _COMIC_ALLOWED_EXTS:
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        if not re.fullmatch(r"[\w-]+", parts[0]):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+        base_dir = Path(self.directory).resolve()
+        try:
+            candidate = (base_dir / norm).resolve()
+            if not candidate.is_relative_to(base_dir):
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        except OSError:
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        if len(parts) == 2:
+            resp = await super().get_response(norm, scope)
+            if resp.status_code == 200:
+                resp.headers["Cache-Control"] = "private, no-cache"
+            return resp
+
+        if not re.fullmatch(r"[\w-]+", parts[1]):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        vol_dir = base_dir / parts[0] / parts[1]
+
+        if len(parts) >= 3 and parts[2].lower().startswith("rev_"):
+            if (
+                len(parts) != 4
+                or not EDITION_DIR.fullmatch(parts[2])
+                or not await anyio.to_thread.run_sync(edition_asset_is_public, vol_dir, parts[2], parts[3])
+            ):
+                return JSONResponse(status_code=404, content={"detail": "动态素材尚未发布"})
+            resp = await super().get_response(norm, scope)
+            if resp.status_code == 200:
+                resp.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+            return resp
+
+        if len(parts) == 3:
+            allowed = await anyio.to_thread.run_sync(legacy_policy_allows_file, vol_dir, parts[2])
+            if not allowed:
+                return JSONResponse(status_code=404, content={"detail": "漫画尚未发布"})
+            resp = await super().get_response(norm, scope)
+            if resp.status_code == 200:
+                resp.headers["Cache-Control"] = "private, no-cache"
+            return resp
+
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+
+# Serve comic pages strictly from JuQingChuangZuo/comics through the normalized gate
+app.mount("/comics", ComicStaticFiles(directory=str(COMICS_DIR)), name="comics")
 if DESIGN_REFS_DIR.exists():
     app.mount("/design-refs", StaticFiles(directory=str(DESIGN_REFS_DIR)), name="design_refs")
 
 FRONTEND_DIST = resolve_frontend_dist()
+_SPA_INDEX_LOCK = threading.Lock()
+_SPA_INDEX_CACHE: dict[str, tuple[int, Path, frozenset[str]]] = {}
+
+
+def _get_spa_index(dist_dir: Path) -> tuple[Path | None, frozenset[str]]:
+    if not dist_dir.exists() or not dist_dir.is_dir():
+        return None, frozenset()
+    dist_resolved = dist_dir.resolve()
+    key = str(dist_resolved)
+    try:
+        dir_mtime = dist_resolved.stat().st_mtime_ns
+    except OSError:
+        return None, frozenset()
+    with _SPA_INDEX_LOCK:
+        cached = _SPA_INDEX_CACHE.get(key)
+        if cached is not None and cached[0] == dir_mtime:
+            return cached[1], cached[2]
+    allowed: set[str] = set()
+    for p in dist_resolved.rglob("*"):
+        if not p.is_file():
+            continue
+        try:
+            rp = p.resolve()
+            rel = rp.relative_to(dist_resolved)
+        except (OSError, ValueError):
+            continue
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        allowed.add(rel.as_posix())
+    frozen = frozenset(allowed)
+    with _SPA_INDEX_LOCK:
+        _SPA_INDEX_CACHE[key] = (dir_mtime, dist_resolved, frozen)
+    return dist_resolved, frozen
+
+
 if FRONTEND_DIST.exists():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+    _get_spa_index(FRONTEND_DIST)
 
-    @app.get("/{full_path:path}")
-    def serve_spa(full_path: str):
-        target = FRONTEND_DIST / full_path
-        if full_path and target.exists() and target.is_file():
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa(full_path: str):
+    dist_resolved, spa_files = _get_spa_index(FRONTEND_DIST)
+    if dist_resolved is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    index_file = dist_resolved / "index.html"
+    if full_path in ("", "index.html"):
+        if not index_file.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(str(index_file), headers={"Cache-Control": "no-cache"})
+
+    if (
+        ".." in full_path
+        or "\\" in full_path
+        or ":" in full_path
+        or full_path.startswith("/")
+        or any(part.startswith(".") for part in full_path.split("/"))
+    ):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if full_path in spa_files:
+        target = (dist_resolved / full_path).resolve()
+        if target.is_relative_to(dist_resolved) and target.is_file():
             return FileResponse(str(target))
-        return FileResponse(str(FRONTEND_DIST / "index.html"))
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if (
+        full_path.startswith(("api/", "comics/", "design-refs/"))
+        or full_path in ("api", "comics", "design-refs")
+        or "." in full_path.rsplit("/", 1)[-1]
+    ):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="Not Found")
+    return FileResponse(str(index_file), headers={"Cache-Control": "no-cache"})

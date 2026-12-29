@@ -4,12 +4,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from backend.config import IS_CLOUD
+from backend.config import DATA_DIR, IS_CLOUD, NOVEL_DATA_DIR
 
 if IS_CLOUD:
-    LOCK_FILE = Path("/root/comic_hub_data/.shared-locks/desktop_agent.lock")
+    LOCK_FILE = DATA_DIR / ".shared-locks" / "desktop_agent.lock"
 else:
-    LOCK_FILE = Path(r"D:\RuanJian\NovelRemoteHub\.shared-locks\desktop_agent.lock")
+    LOCK_FILE = NOVEL_DATA_DIR / ".shared-locks" / "desktop_agent.lock"
 
 
 def get_lock_status(stale_seconds: float = 1800.0) -> dict[str, Any]:

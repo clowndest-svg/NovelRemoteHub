@@ -19,12 +19,13 @@
       </div>
 
       <div v-if="activeBook" class="nh-hero-body">
-        <div class="nh-cover-wrap">
+        <div class="nh-cover-wrap nh-book-cloth">
+          <span class="nh-cloth-name font-serif-tang" aria-hidden="true">{{ activeBook.title }}</span>
           <img
             :key="(activeBook.id || activeBook.title) + '_' + coverVersion"
             :src="coverSrc(activeBook)"
-            :alt="activeBook.title"
-            @error="onCoverError($event)"
+            alt=""
+            @error="hideBrokenCover"
           />
         </div>
 
@@ -288,9 +289,11 @@
         <div v-if="activeSettingFile" class="nh-setting-editor">
           <div class="nh-se-head">
             <span>{{ activeSettingFile }}</span>
-            <button class="nh-icon-pill gold" @click="saveSettingDoc">{{ savingSetting ? '保存中...' : '💾 保存设定' }}</button>
+            <button class="nh-icon-pill gold" :disabled="loadingSettingDoc || savingSetting" @click="saveSettingDoc">
+              {{ loadingSettingDoc ? '读取中...' : savingSetting ? '保存中...' : '💾 保存设定' }}
+            </button>
           </div>
-          <textarea v-model="activeSettingContent" rows="15" class="nh-editor-area"></textarea>
+          <textarea v-model="activeSettingContent" :disabled="loadingSettingDoc" rows="15" class="nh-editor-area"></textarea>
         </div>
       </div>
     </section>
@@ -310,12 +313,17 @@
 
       <div class="nh-tomato-picker">
         <ThemeChoice v-model="tomatoTargetFile" label="选择审校章节" :options="chapterChoices" @change="runStandaloneTomatoAudit()" />
-        <button class="nh-icon-pill gold" @click="runStandaloneTomatoAudit">🔍 全面体检</button>
-        <button class="nh-icon-pill gold" @click="runStandaloneTomatoFix">✨ 一键修复并保存</button>
-        <button class="nh-icon-pill" @click="repairChapterWithAi">🤖 AI深度精修回炉</button>
+        <button class="nh-icon-pill" :disabled="loadingTomatoAudit || fixingTomato" @click="runStandaloneTomatoAudit">
+          {{ loadingTomatoAudit ? '体检中...' : '🔍 全面体检' }}
+        </button>
+        <button class="nh-icon-pill gold" :disabled="loadingTomatoAudit || fixingTomato || !tomatoTargetFile" @click="runStandaloneTomatoFix">
+          {{ fixingTomato ? '修复保存中...' : '✨ 一键修复并保存' }}
+        </button>
+        <button class="nh-icon-pill" :disabled="loadingTomatoAudit || fixingTomato || !tomatoTargetFile" @click="repairChapterWithAi">🤖 AI深度精修回炉</button>
       </div>
 
-      <div v-if="standaloneAudit" class="nh-tomato-result">
+      <div v-if="loadingTomatoAudit" class="nh-empty" role="status">正在扫描审校章节正文...</div>
+      <div v-else-if="standaloneAudit" class="nh-tomato-result">
         <div class="nh-audit-summary">
           <span>综合评分：<strong style="color:#f5dda9; font-size:16px;">{{ standaloneAudit.audit?.score ?? 100 }} 分</strong></span>
           <span>净字数：{{ standaloneAudit.char_count || 0 }}</span>
@@ -328,6 +336,7 @@
             v-for="(h, i) in standaloneAudit.audit.typo_hits"
             :key="'ty'+i"
             class="nh-icon-pill"
+            :disabled="fixingTomato"
             @click="replaceSingleTypo(h.wrong, h.correct)"
           >
             点击修正：{{ h.wrong }} → {{ h.correct }}
@@ -355,12 +364,14 @@
       <div class="nh-extras-grid">
         <div>
           <label class="nh-lbl">✍️ 作者有话说（随发布同步）</label>
-          <textarea v-model="extrasForm.author_note" rows="5" class="nh-input" placeholder="写给读者的感言、剧情伏笔彩蛋..."></textarea>
+          <textarea v-model="extrasForm.author_note" :disabled="loadingExtras" rows="5" class="nh-input" placeholder="写给读者的感言、剧情伏笔彩蛋..."></textarea>
           <label class="nh-lbl" style="margin-top:10px;">💬 精选段评/章评预设（每行一条）</label>
-          <textarea v-model="extrasForm.comments_text" rows="4" class="nh-input" placeholder="预设互动话题..."></textarea>
+          <textarea v-model="extrasForm.comments_text" :disabled="loadingExtras" rows="4" class="nh-input" placeholder="预设互动话题..."></textarea>
           <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
-            <button class="nh-icon-pill gold" @click="saveChapterExtras">💾 保存互动文案</button>
-            <button class="nh-icon-pill" @click="dispatchIllustTask">🎨 召唤AI绘制本章4张插图</button>
+            <button class="nh-icon-pill gold" :disabled="loadingExtras || savingExtras || !extrasTargetFile" @click="saveChapterExtras">
+              {{ loadingExtras ? '读取中...' : savingExtras ? '保存中...' : '💾 保存互动文案' }}
+            </button>
+            <button class="nh-icon-pill" :disabled="loadingExtras || !extrasTargetFile" @click="dispatchIllustTask">🎨 召唤AI绘制本章4张插图</button>
           </div>
         </div>
         <div class="nh-illust-gallery">
@@ -393,14 +404,15 @@
       :initial-audit="tomatoAudit"
       :chapter-comic-link="getChapterComicLink(readingChapter)"
       :fetch-chapter-content="fetchChapterContent"
+      :save-chapter-content="onReaderSaveChapter"
       :saving-chapter="savingChapter"
-      @close="readingChapter = null"
+      @close="closeNovelReader"
       @chapter-change="onReaderChapterChange"
       @reading-progress="saveReadingPosition"
       @save-chapter="onReaderSaveChapter"
       @run-audit="onReaderRunAudit"
       @run-autofix="onReaderAutoFix"
-      @open-comic="(ch) => { openChapterComic(ch); readingChapter = null; }"
+      @open-comic="(ch) => { void flushReadingProgress(); openChapterComic(ch); readingChapter = null; }"
       @delete-chapter="(ch) => deleteChapter(ch)"
       @toast="(m) => emit('toast', m)"
     />
@@ -420,7 +432,10 @@
             :class="{ active: (b.id || b.title) === selectedBookId }"
             @click="selectedBookId = b.id || b.title; showBookHall = false; onBookChange()"
           >
-            <img :key="(b.id || b.title) + '_' + coverVersion" :src="coverSrc(b)" :alt="b.title" @error="onCoverError($event)" />
+            <div class="nh-hall-cover nh-book-cloth">
+              <span class="nh-cloth-name font-serif-tang" aria-hidden="true">{{ b.title }}</span>
+              <img :key="(b.id || b.title) + '_' + coverVersion" :src="coverSrc(b)" alt="" loading="lazy" @error="hideBrokenCover" />
+            </div>
             <div class="nh-hall-info">
               <strong class="font-serif-tang">《{{ b.title }}》</strong>
               <span>{{ b.genre || '网文连载' }}</span>
@@ -447,14 +462,15 @@
         <label class="nh-lbl">作品体量策略</label>
         <ThemeChoice v-model="editBookForm.novel_type" label="作品类型" :options="[{value:'million_long', label:'百万字以上长篇连载'}, {value:'mid_short', label:'中短篇精品（5万~30万字）'}, {value:'short_story', label:'短篇故事（1万~5万字）'}]" />
         <label class="nh-lbl">更换封面图片（PNG/JPG）</label>
-        <input type="file" accept="image/*" class="nh-input" @change="onCoverFilePicked" />
+        <p v-if="isApkWebview" class="nh-panel-sub">当前 Android 客户端暂不支持直接打开系统相册，请在手机浏览器或桌面端更换封面。</p>
+        <input v-else type="file" accept="image/*" class="nh-input" @change="onCoverFilePicked" />
         <label class="nh-lbl">作品简介</label>
         <textarea v-model="editBookForm.description" rows="3" class="nh-input"></textarea>
         <div class="nh-modal-actions" style="justify-content:space-between;">
-          <button class="nh-icon-pill danger" @click="confirmDeleteCurrentBook">🗑 安全删书</button>
+          <button class="nh-icon-pill danger" :disabled="submittingMeta" @click="confirmDeleteCurrentBook">🗑 安全删书</button>
           <div style="display:flex; gap:8px;">
-            <button class="nh-icon-pill" @click="showEditBook = false">取消</button>
-            <button class="nh-icon-pill gold" @click="submitEditBook">💾 保存资料</button>
+            <button class="nh-icon-pill" :disabled="submittingMeta" @click="showEditBook = false">取消</button>
+            <button class="nh-icon-pill gold" :disabled="submittingMeta" @click="submitEditBook">{{ submittingMeta ? '保存中...' : '💾 保存资料' }}</button>
           </div>
         </div>
       </div>
@@ -634,8 +650,9 @@ import {
   Sparkles,
   Wand2
 } from "lucide-vue-next";
-import { computed, onMounted, reactive, ref, watch } from "vue";
-import { IS_CLOUD_WEB, apiFetch, assetUrl, novelApiFetch, novelApiUrl } from "../utils/urlBase";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { createLatestRequest, createNovelProgressQueue } from "../utils/latestRequest.js";
+import { IS_APK_WEBVIEW, IS_CLOUD_WEB, apiFetch, novelApiFetch, novelApiUrl, safeStorage } from "../utils/urlBase.js";
 import TomatoNovelReader from "./TomatoNovelReader.vue";
 
 const props = defineProps({
@@ -646,16 +663,24 @@ const props = defineProps({
   isAdmin: Boolean
 });
 
-const emit = defineEmits(["open-studio", "open-comic-reader", "toggle-novel-bookshelf", "refresh-novels", "refresh-series", "toast"]);
+const emit = defineEmits([
+  "open-studio",
+  "open-comic-reader",
+  "toggle-novel-bookshelf",
+  "novel-progress-saved",
+  "auth-required",
+  "refresh-novels",
+  "refresh-series",
+  "toast"
+]);
 
+const isApkWebview = IS_APK_WEBVIEW;
 const books = ref([]);
 const chapterProgress = ref(Object.create(null));
 const lastReadFile = ref("");
-const sessionToken = localStorage.getItem("novel_token") || "";
-let pendingProgress = Promise.resolve();
 let catalogRequest = 0;
 let chapterRequest = 0;
-const selectedBookId = ref(props.initialBookId || localStorage.getItem("nrh_active_book") || "");
+const selectedBookId = ref(props.initialBookId || safeStorage.get("nrh_active_book") || "");
 const coverVersion = ref(0);
 const volumes = ref([]);
 const chapters = ref([]);
@@ -696,17 +721,50 @@ const showTomatoPanel = ref(false);
 const settingDocs = ref([]);
 const activeSettingFile = ref("");
 const activeSettingContent = ref("");
+const loadingSettingDoc = ref(false);
 const savingSetting = ref(false);
 
 // Standalone Tomato tab
 const tomatoTargetFile = ref("");
 const standaloneAudit = ref(null);
 const standaloneTomatoText = ref("");
+const loadingTomatoAudit = ref(false);
+const fixingTomato = ref(false);
 
 // Extras & Illustrations tab
 const extrasTargetFile = ref("");
 const extrasData = ref(null);
 const extrasForm = reactive({ author_note: "", comments_text: "" });
+const loadingExtras = ref(false);
+const savingExtras = ref(false);
+const submittingMeta = ref(false);
+
+// Latest-request concurrency controllers
+const booksReq = createLatestRequest();
+const settingDocReq = createLatestRequest({ onLoadingChange: (v) => { loadingSettingDoc.value = v; } });
+const tomatoAuditReq = createLatestRequest({ onLoadingChange: (v) => { loadingTomatoAudit.value = v; } });
+const extrasReq = createLatestRequest({ onLoadingChange: (v) => { loadingExtras.value = v; } });
+const outlineReq = createLatestRequest();
+
+let unmounted = false;
+
+const progressQueue = createNovelProgressQueue({
+  request: apiFetch,
+  debounceMs: 350,
+  onSaved(pos) {
+    if (!unmounted) emit("novel-progress-saved", pos);
+  },
+  onAuthRequired() {
+    if (unmounted) return;
+    emit("toast", "登录已失效，请重新登录以同步阅读进度");
+    emit("auth-required");
+  },
+  onStatus(status) {
+    if (!unmounted && status === "unsynced") {
+      emit("toast", "阅读位置未同步，请检查登录状态或网络");
+    }
+  }
+});
 
 // AI Dispatcher & Queue
 const workflows = [
@@ -840,21 +898,20 @@ function formatWords(w) {
 }
 
 function coverSrc(b) {
-  let u = novelApiUrl(`/cover?book=${encodeURIComponent(b.id || b.title)}&size=thumb&v=${coverVersion.value}`);
-  if (IS_CLOUD_WEB) {
-    try {
-      const tok = localStorage.getItem("novel_token") || "";
-      if (tok) u += `&token=${encodeURIComponent(tok)}`;
-    } catch {}
-  }
-  return u;
+  return novelApiUrl(`/cover?book=${encodeURIComponent(b.id || b.title)}&size=thumb&v=${coverVersion.value}`);
 }
 
-function onCoverError(ev) {
-  const fallback = assetUrl("/design-refs/hero_art.png");
-  if (ev?.target && ev.target.src !== fallback) {
-    ev.target.src = fallback;
+function hideBrokenCover(ev) {
+  if (ev?.currentTarget) {
+    ev.currentTarget.hidden = true;
   }
+}
+
+function formatNovelHttpError(res, data, fallback) {
+  if (res?.status === 503 && data?.code === "LOCAL_DB_UNAVAILABLE") {
+    return data?.detail || "本机数据库暂不可用，写操作已被保护性拦截，请稍后重试";
+  }
+  return data?.detail || data?.error || fallback;
 }
 
 function getChapterComicLink(ch) {
@@ -885,33 +942,73 @@ function illustrationSrc(name) {
   );
 }
 
-async function loadBooks() {
-  try {
-    const res = await novelApiFetch("/books");
-    if (!res.ok) return;
-    const data = await res.json();
-    books.value = data.books || [];
-    if (books.value.length > 0) {
-      const exists = books.value.some((b) => (b.id || b.title) === selectedBookId.value);
-      if (!exists) selectedBookId.value = books.value[0].id || books.value[0].title;
-      await loadChapters();
-      if (subPanel.value === "ai") await checkOutlines();
-    }
-  } catch {}
-}
+function clearActiveBookSubPanels({ clearSelectedId = false } = {}) {
+  ++catalogRequest;
+  ++chapterRequest;
+  settingDocReq.invalidate();
+  tomatoAuditReq.invalidate();
+  extrasReq.invalidate();
+  outlineReq.invalidate();
 
-async function onBookChange() {
-  localStorage.setItem("nrh_active_book", selectedBookId.value);
-  activeSettingFile.value = "";
+  if (clearSelectedId) {
+    selectedBookId.value = "";
+    safeStorage.remove("nrh_active_book");
+  }
   readingChapter.value = null;
   chapters.value = [];
   volumes.value = [];
+  loadingChapters.value = false;
+  catalogError.value = "";
   chapterProgress.value = Object.create(null);
   lastReadFile.value = "";
   chapterDraft.value = "";
   tomatoAudit.value = null;
+  settingDocs.value = [];
+  activeSettingFile.value = "";
+  activeSettingContent.value = "";
+  tomatoTargetFile.value = "";
   standaloneAudit.value = null;
+  standaloneTomatoText.value = "";
+  extrasTargetFile.value = "";
+  extrasData.value = null;
+  extrasForm.author_note = "";
+  extrasForm.comments_text = "";
   outlineCheckInfo.value = null;
+}
+
+async function loadBooks() {
+  return booksReq.run(async (ctx) => {
+    try {
+      const res = await novelApiFetch("/books", { signal: ctx.signal });
+      if (!ctx.isCurrent()) return;
+      if (res.status === 401) { emit("auth-required"); return; }
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!ctx.isCurrent()) return;
+      books.value = Array.isArray(data.books) ? data.books : [];
+      if (books.value.length > 0) {
+        const exists = books.value.some((b) => (b.id || b.title) === selectedBookId.value);
+        if (!exists) {
+          selectedBookId.value = books.value[0].id || books.value[0].title;
+          safeStorage.set("nrh_active_book", selectedBookId.value);
+        }
+        await loadChapters();
+        if (!ctx.isCurrent()) return;
+        if (subPanel.value === "ai") await checkOutlines();
+        if (subPanel.value === "settings") await loadSettings();
+        if (subPanel.value === "tomato") await initTomatoPanel();
+        if (subPanel.value === "extras") await initExtrasPanel();
+      } else {
+        clearActiveBookSubPanels({ clearSelectedId: true });
+      }
+    } catch {}
+  });
+}
+
+async function onBookChange() {
+  if (selectedBookId.value) safeStorage.set("nrh_active_book", selectedBookId.value);
+  await flushReadingProgress();
+  clearActiveBookSubPanels({ clearSelectedId: false });
   await loadChapters();
   if (subPanel.value === "ai") await checkOutlines();
   if (subPanel.value === "settings") await loadSettings();
@@ -978,50 +1075,53 @@ function onReaderChapterChange(ch) {
 }
 
 function saveReadingPosition(position) {
+  if (!position?.chapter_file) return;
+  const bookId = position.book_id || selectedBookId.value;
   const file = position.chapter_file;
-  if (position.book_id === selectedBookId.value) {
+  const normalized = { ...position, book_id: bookId };
+  if (bookId === selectedBookId.value) {
     const previous = chapterProgress.value[file];
+    const pct = Math.max(previous?.read_percent || 0, Number(position.read_percent) || 0);
     chapterProgress.value[file] = {
-      ...position,
-      read_percent: Math.max(previous?.read_percent || 0, position.read_percent)
+      ...normalized,
+      read_percent: pct
     };
     lastReadFile.value = file;
   }
-  const body = JSON.stringify(position);
-  pendingProgress = pendingProgress.then(async () => {
-    if (!sessionToken) return;
-    const res = await apiFetch("/api/novels/progress", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Novel-Token": sessionToken },
-      body,
-      keepalive: true
-    });
-    if (!res.ok) throw new Error(String(res.status));
-    emit("refresh-novels");
-  }).catch(() => emit("toast", "阅读位置未同步，请检查登录状态或网络"));
+  emit("novel-progress-saved", normalized);
+  progressQueue.enqueue(normalized);
+}
+
+function closeNovelReader() {
+  void flushReadingProgress();
+  readingChapter.value = null;
 }
 
 async function resumeReading() {
-  await pendingProgress;
+  await flushReadingProgress();
   const chapter = chapters.value.find(ch => ch.filename === lastReadFile.value) || chapters.value[0];
   if (chapter) await openChapter(chapter);
 }
 
-async function onReaderSaveChapter({ chapter, content }) {
-  if (chapter) readingChapter.value = chapter;
-  chapterDraft.value = content ?? chapterDraft.value;
-  await saveCurrentChapter();
+async function onReaderSaveChapter({ chapter, content } = {}) {
+  const targetBook = selectedBookId.value;
+  const targetCh = chapter || readingChapter.value;
+  const nextContent = typeof content === "string" ? content : chapterDraft.value;
+  if (!targetBook || !targetCh?.filename) return { ok: false };
+  return saveChapterToBackend(targetBook, targetCh, nextContent);
 }
 
 async function onReaderRunAudit(ch) {
-  if (ch) readingChapter.value = ch;
-  await runTomatoAuditInReader();
+  const targetCh = ch || readingChapter.value;
+  if (!targetCh?.filename) return;
+  await runTomatoAuditInReader(targetCh);
 }
 
-async function onReaderAutoFix({ chapter, content }) {
-  if (chapter) readingChapter.value = chapter;
-  if (typeof content === "string") chapterDraft.value = content;
-  await runTomatoAutoFixInReader();
+async function onReaderAutoFix({ chapter, content } = {}) {
+  const targetCh = chapter || readingChapter.value;
+  const nextContent = typeof content === "string" ? content : chapterDraft.value;
+  if (!targetCh?.filename) return;
+  await runTomatoAutoFixInReader(targetCh, nextContent);
 }
 
 async function openChapter(ch) {
@@ -1042,66 +1142,107 @@ async function openChapter(ch) {
   }
 }
 
-async function saveCurrentChapter() {
-  if (!readingChapter.value) return;
+async function saveChapterToBackend(targetBook, targetCh, contentText) {
+  if (savingChapter.value) return { ok: false };
   savingChapter.value = true;
   try {
     const res = await novelApiFetch("/save_chapter", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        book: selectedBookId.value,
-        file: readingChapter.value.filename,
-        content: chapterDraft.value,
-        volume: readingChapter.value.volume || "第一卷"
+        book: targetBook,
+        file: targetCh.filename,
+        content: contentText,
+        volume: targetCh.volume || "第一卷"
       })
     });
-    if (res.ok) {
-      const data = await res.json();
-      tomatoAudit.value = data.audit || tomatoAudit.value;
-      emit("toast", "章节正文已保存并同步至统一库");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      if (res.status === 401) emit("auth-required");
+      emit("toast", formatNovelHttpError(res, data, "章节保存失败，草稿已保留"));
+      return { ok: false };
+    }
+    if (selectedBookId.value === targetBook) {
+      if (readingChapter.value?.filename === targetCh.filename) {
+        chapterDraft.value = contentText;
+        tomatoAudit.value = data.audit || tomatoAudit.value;
+      }
       await loadChapters();
     }
+    emit("toast", "章节正文已保存并同步至统一库");
+    return { ok: true, audit: data.audit ?? null };
+  } catch {
+    emit("toast", "网络异常，章节尚未保存，编辑草稿已保留");
+    return { ok: false };
   } finally {
     savingChapter.value = false;
   }
 }
 
-async function runTomatoAuditInReader() {
-  if (!readingChapter.value) return;
-  const res = await novelApiFetch(
-    `/tomato_clean?book=${encodeURIComponent(selectedBookId.value)}&file=${encodeURIComponent(readingChapter.value.filename)}`
-  );
-  if (res.ok) {
+async function runTomatoAuditInReader(targetCh = readingChapter.value) {
+  const targetBook = selectedBookId.value;
+  const targetFile = targetCh?.filename;
+  if (!targetBook || !targetFile) return;
+  try {
+    const res = await novelApiFetch(
+      `/tomato_clean?book=${encodeURIComponent(targetBook)}&file=${encodeURIComponent(targetFile)}`
+    );
+    if (!res.ok) {
+      emit("toast", "番茄智审请求失败，请稍后重试");
+      return;
+    }
     const data = await res.json();
-    tomatoAudit.value = data.audit || null;
-    showTomatoPanel.value = true;
+    if (selectedBookId.value !== targetBook) return;
+    if (readingChapter.value?.filename === targetFile) {
+      tomatoAudit.value = data.audit || null;
+      showTomatoPanel.value = true;
+    }
+  } catch {
+    emit("toast", "网络异常，未能完成番茄智审");
   }
 }
 
-async function runTomatoAutoFixInReader() {
-  if (!readingChapter.value) return;
-  const res = await novelApiFetch("/tomato_autofix", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      book: selectedBookId.value,
-      file: readingChapter.value.filename,
-      content: chapterDraft.value,
-      save: true
-    })
-  });
-  if (res.ok) {
-    const data = await res.json();
-    chapterDraft.value = data.content || chapterDraft.value;
-    tomatoAudit.value = data.audit || tomatoAudit.value;
+async function runTomatoAutoFixInReader(targetCh = readingChapter.value, sourceContent = chapterDraft.value) {
+  const targetBook = selectedBookId.value;
+  const targetFile = targetCh?.filename;
+  if (!targetBook || !targetFile) return;
+  try {
+    const res = await novelApiFetch("/tomato_autofix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        book: targetBook,
+        file: targetFile,
+        content: sourceContent,
+        save: true
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      emit("toast", formatNovelHttpError(res, data, "一键修复保存失败"));
+      return;
+    }
+    if (selectedBookId.value !== targetBook) return;
+    const fixedText = typeof data.content === "string" ? data.content : sourceContent;
+    tomatoReaderRef.value?.applyChapterContent?.(targetFile, fixedText, data.audit ?? null);
+    if (readingChapter.value?.filename === targetFile) {
+      chapterDraft.value = fixedText;
+      tomatoAudit.value = data.audit || tomatoAudit.value;
+    }
     emit("toast", `已修复 ${data.replaced_count || 0} 处排版/错别字并保存`);
+  } catch {
+    emit("toast", "网络异常，未能执行一键修复");
   }
 }
 
 // Standalone Tomato Panel
 async function initTomatoPanel() {
-  if (!chapters.value.length) return;
+  if (!chapters.value.length) {
+    tomatoTargetFile.value = "";
+    standaloneAudit.value = null;
+    standaloneTomatoText.value = "";
+    return;
+  }
   if (!tomatoTargetFile.value || !chapters.value.some((c) => c.filename === tomatoTargetFile.value)) {
     tomatoTargetFile.value = chapters.value[chapters.value.length - 1].filename;
   }
@@ -1109,61 +1250,111 @@ async function initTomatoPanel() {
 }
 
 async function runStandaloneTomatoAudit() {
-  if (!tomatoTargetFile.value) return;
-  const res = await novelApiFetch(
-    `/tomato_clean?book=${encodeURIComponent(selectedBookId.value)}&file=${encodeURIComponent(tomatoTargetFile.value)}`
-  );
-  if (res.ok) {
-    const data = await res.json();
-    standaloneAudit.value = data;
-    standaloneTomatoText.value = data.content || "";
-  }
+  const targetBook = selectedBookId.value;
+  const targetFile = tomatoTargetFile.value;
+  standaloneAudit.value = null;
+  standaloneTomatoText.value = "";
+  if (!targetBook || !targetFile) return;
+  return tomatoAuditReq.run(async (ctx) => {
+    try {
+      const res = await novelApiFetch(
+        `/tomato_clean?book=${encodeURIComponent(targetBook)}&file=${encodeURIComponent(targetFile)}`,
+        { signal: ctx.signal }
+      );
+      if (!ctx.isCurrent() || selectedBookId.value !== targetBook || tomatoTargetFile.value !== targetFile) return;
+      if (res.ok) {
+        const data = await res.json();
+        if (!ctx.isCurrent() || selectedBookId.value !== targetBook || tomatoTargetFile.value !== targetFile) return;
+        standaloneAudit.value = data;
+        standaloneTomatoText.value = data.content || "";
+      }
+    } catch {}
+  });
 }
 
 async function runStandaloneTomatoFix() {
-  const res = await novelApiFetch("/tomato_autofix", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      book: selectedBookId.value,
-      file: tomatoTargetFile.value,
-      content: standaloneTomatoText.value,
-      save: true
-    })
-  });
-  if (res.ok) {
-    const data = await res.json();
-    standaloneAudit.value = data;
-    standaloneTomatoText.value = data.content || standaloneTomatoText.value;
+  if (loadingTomatoAudit.value || fixingTomato.value || !tomatoTargetFile.value) return;
+  const targetBook = selectedBookId.value;
+  const targetFile = tomatoTargetFile.value;
+  const snapshotText = standaloneTomatoText.value;
+  fixingTomato.value = true;
+  try {
+    const res = await novelApiFetch("/tomato_autofix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        book: targetBook,
+        file: targetFile,
+        content: snapshotText,
+        save: true
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      emit("toast", formatNovelHttpError(res, data, "番茄规范修复保存失败"));
+      return;
+    }
+    const nextText = typeof data.content === "string" ? data.content : snapshotText;
     if (IS_CLOUD_WEB) {
-      await novelApiFetch("/save_chapter", {
+      const saveRes = await novelApiFetch("/save_chapter", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ book: selectedBookId.value, file: tomatoTargetFile.value, content: standaloneTomatoText.value })
+        body: JSON.stringify({ book: targetBook, file: targetFile, content: nextText })
       });
+      if (!saveRes.ok) {
+        const saveData = await saveRes.json().catch(() => ({}));
+        emit("toast", formatNovelHttpError(saveRes, saveData, "番茄修复结果写盘失败"));
+        return;
+      }
     }
+    if (selectedBookId.value === targetBook && tomatoTargetFile.value === targetFile) {
+      standaloneAudit.value = data;
+      standaloneTomatoText.value = nextText;
+    }
+    tomatoReaderRef.value?.applyChapterContent?.(targetFile, nextText, data.audit ?? null);
     emit("toast", `番茄规范已修复 ${data.replaced_count || 0} 处并写盘保存`);
+  } catch {
+    emit("toast", "网络异常，未能保存番茄修复结果");
+  } finally {
+    fixingTomato.value = false;
   }
 }
 
 async function replaceSingleTypo(wrong, correct) {
-  const res = await novelApiFetch("/tomato_autofix", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      book: selectedBookId.value,
-      file: tomatoTargetFile.value,
-      content: standaloneTomatoText.value,
-      wrong_word: wrong,
-      correct_word: correct,
-      save: true
-    })
-  });
-  if (res.ok) {
-    const data = await res.json();
-    standaloneAudit.value = data;
-    standaloneTomatoText.value = data.content || standaloneTomatoText.value;
+  if (loadingTomatoAudit.value || fixingTomato.value || !tomatoTargetFile.value) return;
+  const targetBook = selectedBookId.value;
+  const targetFile = tomatoTargetFile.value;
+  const snapshotText = standaloneTomatoText.value;
+  fixingTomato.value = true;
+  try {
+    const res = await novelApiFetch("/tomato_autofix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        book: targetBook,
+        file: targetFile,
+        content: snapshotText,
+        wrong_word: wrong,
+        correct_word: correct,
+        save: true
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      emit("toast", formatNovelHttpError(res, data, "替换错别字失败"));
+      return;
+    }
+    const nextText = typeof data.content === "string" ? data.content : snapshotText;
+    if (selectedBookId.value === targetBook && tomatoTargetFile.value === targetFile) {
+      standaloneAudit.value = data;
+      standaloneTomatoText.value = nextText;
+    }
+    tomatoReaderRef.value?.applyChapterContent?.(targetFile, nextText, data.audit ?? null);
     emit("toast", `已将「${wrong}」替换为「${correct}」`);
+  } catch {
+    emit("toast", "网络异常，未能替换错别字");
+  } finally {
+    fixingTomato.value = false;
   }
 }
 
@@ -1198,7 +1389,13 @@ function openFanqieModal() {
 
 // Chapter Extras & Illustrations
 async function initExtrasPanel() {
-  if (!chapters.value.length) return;
+  if (!chapters.value.length) {
+    extrasTargetFile.value = "";
+    extrasData.value = null;
+    extrasForm.author_note = "";
+    extrasForm.comments_text = "";
+    return;
+  }
   if (!extrasTargetFile.value || !chapters.value.some((c) => c.filename === extrasTargetFile.value)) {
     extrasTargetFile.value = chapters.value[chapters.value.length - 1].filename;
   }
@@ -1206,34 +1403,59 @@ async function initExtrasPanel() {
 }
 
 async function loadChapterExtras() {
-  if (!extrasTargetFile.value) return;
-  const res = await novelApiFetch(
-    `/chapter_extras?book=${encodeURIComponent(selectedBookId.value)}&file=${encodeURIComponent(extrasTargetFile.value)}`
-  );
-  if (res.ok) {
-    const data = await res.json();
-    extrasData.value = data.meta || data;
-    extrasForm.author_note = data.meta?.author_note || "";
-    extrasForm.comments_text = (data.meta?.chapter_comments || []).join("\n");
-  }
+  const targetBook = selectedBookId.value;
+  const targetFile = extrasTargetFile.value;
+  extrasData.value = null;
+  extrasForm.author_note = "";
+  extrasForm.comments_text = "";
+  if (!targetBook || !targetFile) return;
+  return extrasReq.run(async (ctx) => {
+    try {
+      const res = await novelApiFetch(
+        `/chapter_extras?book=${encodeURIComponent(targetBook)}&file=${encodeURIComponent(targetFile)}`,
+        { signal: ctx.signal }
+      );
+      if (!ctx.isCurrent() || selectedBookId.value !== targetBook || extrasTargetFile.value !== targetFile) return;
+      if (res.ok) {
+        const data = await res.json();
+        if (!ctx.isCurrent() || selectedBookId.value !== targetBook || extrasTargetFile.value !== targetFile) return;
+        extrasData.value = data.meta || data;
+        extrasForm.author_note = data.meta?.author_note || "";
+        extrasForm.comments_text = (data.meta?.chapter_comments || []).join("\n");
+      }
+    } catch {}
+  });
 }
 
 async function saveChapterExtras() {
+  if (loadingExtras.value || savingExtras.value || !extrasTargetFile.value) return;
+  const targetBook = selectedBookId.value;
+  const targetFile = extrasTargetFile.value;
+  const noteSnapshot = extrasForm.author_note;
   const comments = extrasForm.comments_text
     .split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
-  const res = await novelApiFetch("/save_chapter_notes", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      book: selectedBookId.value,
-      file: extrasTargetFile.value,
-      author_note: extrasForm.author_note,
-      chapter_comments: comments
-    })
-  });
-  if (res.ok) emit("toast", "作者有话说与互动章评已保存");
+  savingExtras.value = true;
+  try {
+    const res = await novelApiFetch("/save_chapter_notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        book: targetBook,
+        file: targetFile,
+        author_note: noteSnapshot,
+        chapter_comments: comments
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) emit("toast", "作者有话说与互动章评已保存");
+    else emit("toast", formatNovelHttpError(res, data, "保存互动文案失败"));
+  } catch {
+    emit("toast", "网络异常，未能保存互动文案");
+  } finally {
+    savingExtras.value = false;
+  }
 }
 
 async function dispatchIllustTask() {
@@ -1259,35 +1481,63 @@ async function dispatchIllustTask() {
 
 // Settings Docs
 async function loadSettings() {
-  if (!selectedBookId.value) return;
-  const res = await novelApiFetch(`/settings?book=${encodeURIComponent(selectedBookId.value)}`);
-  if (res.ok) {
-    const data = await res.json();
-    settingDocs.value = data.settings || data.files || [];
-    if (settingDocs.value.length > 0 && !activeSettingFile.value) {
-      await openSettingDoc(settingDocs.value[0].filename || settingDocs.value[0]);
+  const targetBook = selectedBookId.value;
+  if (!targetBook) return;
+  try {
+    const res = await novelApiFetch(`/settings?book=${encodeURIComponent(targetBook)}`);
+    if (selectedBookId.value !== targetBook) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (selectedBookId.value !== targetBook) return;
+      settingDocs.value = data.settings || data.files || [];
+      if (settingDocs.value.length > 0 && !activeSettingFile.value) {
+        await openSettingDoc(settingDocs.value[0].filename || settingDocs.value[0]);
+      } else if (settingDocs.value.length === 0) {
+        activeSettingFile.value = "";
+        activeSettingContent.value = "";
+      }
     }
-  }
+  } catch {}
 }
 
 async function openSettingDoc(fname) {
+  const targetBook = selectedBookId.value;
+  if (!targetBook || !fname) return;
   activeSettingFile.value = fname;
-  const res = await novelApiFetch(
-    `/setting?book=${encodeURIComponent(selectedBookId.value)}&file=${encodeURIComponent(fname)}`
-  );
-  if (res.ok) activeSettingContent.value = (await res.json()).content || "";
+  activeSettingContent.value = "";
+  return settingDocReq.run(async (ctx) => {
+    try {
+      const res = await novelApiFetch(
+        `/setting?book=${encodeURIComponent(targetBook)}&file=${encodeURIComponent(fname)}`,
+        { signal: ctx.signal }
+      );
+      if (!ctx.isCurrent() || selectedBookId.value !== targetBook || activeSettingFile.value !== fname) return;
+      if (res.ok) {
+        const data = await res.json();
+        if (!ctx.isCurrent() || selectedBookId.value !== targetBook || activeSettingFile.value !== fname) return;
+        activeSettingContent.value = data.content || "";
+      }
+    } catch {}
+  });
 }
 
 async function saveSettingDoc() {
-  if (!activeSettingFile.value) return;
+  if (!activeSettingFile.value || loadingSettingDoc.value || savingSetting.value) return;
+  const targetBook = selectedBookId.value;
+  const targetFile = activeSettingFile.value;
+  const snapshotContent = activeSettingContent.value;
   savingSetting.value = true;
   try {
     const res = await novelApiFetch("/save_setting", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ book: selectedBookId.value, file: activeSettingFile.value, content: activeSettingContent.value })
+      body: JSON.stringify({ book: targetBook, file: targetFile, content: snapshotContent })
     });
+    const data = await res.json().catch(() => ({}));
     if (res.ok) emit("toast", "设定文档已保存");
+    else emit("toast", formatNovelHttpError(res, data, "保存设定文档失败"));
+  } catch {
+    emit("toast", "网络异常，未能保存设定文档");
   } finally {
     savingSetting.value = false;
   }
@@ -1296,6 +1546,7 @@ async function saveSettingDoc() {
 async function createNewSettingDoc() {
   const fname = await requestDialog({ title: "新建设定文档", message: "输入 Markdown 文件名", input: "设定文件名", initial: "02_新增设定.md", action: "创建" });
   if (!fname) return;
+  settingDocReq.invalidate();
   activeSettingFile.value = fname.endsWith(".md") ? fname : fname + ".md";
   activeSettingContent.value = `# ${activeSettingFile.value.replace(".md", "")}\n\n`;
   await saveSettingDoc();
@@ -1305,7 +1556,7 @@ async function createNewSettingDoc() {
 // AI & Queue & Modals
 function loadSavedAgentPrefs() {
   try {
-    return JSON.parse(localStorage.getItem("nrh_agent_prefs") || "{}");
+    return JSON.parse(safeStorage.get("nrh_agent_prefs") || "{}");
   } catch {
     return {};
   }
@@ -1319,7 +1570,7 @@ function saveAgentPrefs() {
       model: aiForm.model_tier,
       effort: aiForm.reasoning_effort
     };
-    localStorage.setItem("nrh_agent_prefs", JSON.stringify(prefs));
+    safeStorage.set("nrh_agent_prefs", JSON.stringify(prefs));
   } catch {}
 }
 
@@ -1397,11 +1648,19 @@ function onModelChange() {
 }
 
 async function checkOutlines() {
-  if (!selectedBookId.value) return;
-  try {
-    const res = await novelApiFetch(`/outline_check?book=${encodeURIComponent(selectedBookId.value)}&count=${aiForm.chapter_count || 1}`);
-    if (res.ok) outlineCheckInfo.value = (await res.json()).check;
-  } catch {}
+  const targetBook = selectedBookId.value;
+  if (!targetBook) return;
+  const count = aiForm.chapter_count || 1;
+  return outlineReq.run(async (ctx) => {
+    try {
+      const res = await novelApiFetch(
+        `/outline_check?book=${encodeURIComponent(targetBook)}&count=${count}`,
+        { signal: ctx.signal }
+      );
+      if (!ctx.isCurrent() || selectedBookId.value !== targetBook) return;
+      if (res.ok) outlineCheckInfo.value = (await res.json()).check;
+    } catch {}
+  });
 }
 
 async function submitAiTask() {
@@ -1488,42 +1747,59 @@ function onCoverFilePicked(e) {
 }
 
 async function submitEditBook() {
-  const res = await novelApiFetch("/book_meta", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ book_id: selectedBookId.value, ...editBookForm })
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.ok) {
-    showEditBook.value = false;
-    coverVersion.value++;
-    await loadBooks();
-    emit("refresh-novels");
-    emit("toast", "作品资料与封面已更新");
-  } else {
-    emit("toast", data.detail || data.error || "保存作品资料失败");
+  if (submittingMeta.value) return;
+  submittingMeta.value = true;
+  try {
+    const res = await novelApiFetch("/book_meta", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ book_id: selectedBookId.value, ...editBookForm })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showEditBook.value = false;
+      coverVersion.value++;
+      await loadBooks();
+      emit("refresh-novels");
+      emit("toast", "作品资料与封面已更新");
+    } else {
+      emit("toast", formatNovelHttpError(res, data, "保存作品资料失败"));
+    }
+  } catch {
+    emit("toast", "网络异常，未能保存作品资料");
+  } finally {
+    submittingMeta.value = false;
   }
 }
 
 async function confirmDeleteCurrentBook() {
+  if (submittingMeta.value) return;
+  const targetBook = selectedBookId.value;
   const t = activeBook.value?.title;
   const ans = await requestDialog({ title: "删除小说", message: `输入完整书名「${t}」确认移入回收站`, input: "完整书名", action: "移入回收站", danger: true });
-  if (!ans) return;
-  const res = await novelApiFetch("/delete_book", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ book_id: selectedBookId.value, confirm_title: ans })
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.ok) {
-    showEditBook.value = false;
-    selectedBookId.value = "";
-    await loadBooks();
-    emit("refresh-novels");
-    emit("refresh-series");
-    emit("toast", data.message || "已安全移入回收站");
-  } else {
-    emit("toast", data.detail || data.error || "删除失败");
+  if (!ans || selectedBookId.value !== targetBook) return;
+  submittingMeta.value = true;
+  try {
+    const res = await novelApiFetch("/delete_book", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ book_id: targetBook, confirm_title: ans })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showEditBook.value = false;
+      clearActiveBookSubPanels({ clearSelectedId: true });
+      await loadBooks();
+      emit("refresh-novels");
+      emit("refresh-series");
+      emit("toast", data.message || "已安全移入回收站");
+    } else {
+      emit("toast", formatNovelHttpError(res, data, "删除失败"));
+    }
+  } catch {
+    emit("toast", "网络异常，删除请求未完成");
+  } finally {
+    submittingMeta.value = false;
   }
 }
 
@@ -1772,18 +2048,43 @@ function handleBack() {
 }
 
 function flushReadingProgress() {
-  tomatoReaderRef.value?.flushReadingProgress();
-  return pendingProgress;
+  tomatoReaderRef.value?.flushReadingProgress?.();
+  return progressQueue.flush({ keepalive: true });
 }
 
-defineExpose({ handleBack, flushReadingProgress });
+function isReading() {
+  return Boolean(readingChapter.value);
+}
+
+function onPageHideFlush() {
+  void flushReadingProgress();
+}
+
+defineExpose({ handleBack, flushReadingProgress, isReading });
 
 onMounted(async () => {
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", onPageHideFlush);
+  }
   await loadBooks();
   if (props.initialBookId) {
     await applyExternalNovelNavigation(props.initialBookId, props.initialChapterFile);
   }
   if (props.isAdmin) loadAiPanelData();
+});
+
+onBeforeUnmount(() => {
+  unmounted = true;
+  if (typeof window !== "undefined") {
+    window.removeEventListener("pagehide", onPageHideFlush);
+  }
+  tomatoReaderRef.value?.flushReadingProgress?.();
+  void progressQueue.flush({ keepalive: true });
+  booksReq.invalidate();
+  settingDocReq.invalidate();
+  tomatoAuditReq.invalidate();
+  extrasReq.invalidate();
+  outlineReq.invalidate();
 });
 </script>
 
@@ -1863,7 +2164,24 @@ onMounted(async () => {
   gap: 16px;
   align-items: flex-start;
 }
-/* FIXED: Strict 3:4 aspect-ratio book cover, never stretches awkwardly! */
+/* FIXED: Strict 3:4 aspect-ratio book cover with book-cloth fallback */
+.nh-book-cloth {
+  position: relative;
+  display: grid;
+  place-items: center;
+  background: repeating-linear-gradient(90deg, #2b231a 0 2px, #30271d 2px 3px);
+  color: #dac193;
+}
+.nh-cloth-name {
+  writing-mode: vertical-rl;
+  max-height: 78%;
+  max-width: 66%;
+  overflow: hidden;
+  border-block: 1px solid #8d764f;
+  padding: 5px;
+  letter-spacing: 0.1em;
+  font-size: 13px;
+}
 .nh-cover-wrap {
   width: 114px;
   aspect-ratio: 3 / 4;
@@ -1873,13 +2191,18 @@ onMounted(async () => {
   overflow: hidden;
   border: 1px solid rgba(242, 206, 138, 0.48);
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
-  background: #17120e;
 }
 .nh-cover-wrap img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+.nh-cover-wrap img[hidden],
+.nh-hall-card img[hidden] {
+  display: none;
 }
 
 .nh-book-meta {
@@ -2292,16 +2615,6 @@ onMounted(async () => {
   border: 1px solid rgba(216, 177, 110, 0.3);
 }
 
-/* Reader Overlay */
-.nh-reader-modal {
-  position: fixed;
-  inset: 0;
-  z-index: 2600;
-  padding-top: env(safe-area-inset-top, 0px);
-  background: #0f0d0b;
-  display: flex;
-  flex-direction: column;
-}
 .nh-ch-comic-pill {
   margin-top: 6px;
   cursor: pointer;
@@ -2325,121 +2638,6 @@ onMounted(async () => {
 }
 .nh-ch-del-btn:hover {
   opacity: 1;
-}
-.nh-reader-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 14px;
-  background: #18130e;
-  border-bottom: 1px solid rgba(216, 177, 110, 0.28);
-}
-.nh-bar-title {
-  flex: 1;
-  text-align: center;
-  font-size: 14px;
-  font-weight: 700;
-  color: #f6e4c1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.nh-bar-tools {
-  display: flex;
-  gap: 6px;
-}
-.nh-bar-btn {
-  cursor: pointer;
-  padding: 5px 10px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(216, 177, 110, 0.34);
-  color: #efe1c6;
-  font-size: 12px;
-}
-.nh-bar-btn.gold {
-  background: linear-gradient(135deg, #f3d8a0, #c49245);
-  color: #191107;
-  font-weight: 700;
-}
-.nh-theme-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  background: #14100d;
-  border-bottom: 1px solid rgba(216, 177, 110, 0.14);
-  flex-wrap: wrap;
-}
-.nh-th-chip {
-  cursor: pointer;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(216, 177, 110, 0.24);
-  color: #c9b79e;
-  font-size: 11.5px;
-}
-.nh-th-chip.active {
-  background: rgba(216, 177, 110, 0.22);
-  color: #ffe8bd;
-  border-color: #f5dda9;
-}
-.nh-audit-pill {
-  margin-left: auto;
-  font-size: 11.5px;
-  color: #fbbf24;
-}
-.nh-audit-pill.clean {
-  color: #6ee7b7;
-}
-.nh-tomato-box {
-  padding: 10px 14px;
-  background: #1c150f;
-  border-bottom: 1px solid rgba(216, 177, 110, 0.3);
-  font-size: 12.5px;
-  color: #f3e4ca;
-}
-.nh-tomato-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.nh-reader-paper {
-  flex: 1;
-  overflow-y: auto;
-  padding: 22px max(16px, 12vw) 48px;
-  line-height: 1.95;
-}
-.nh-reader-paper p {
-  text-indent: 2em;
-  margin: 0 0 1em 0;
-}
-.nh-reader-paper.theme-obsidian {
-  background: #110e0b;
-  color: #eee2ce;
-}
-.nh-reader-paper.theme-sepia {
-  background: #f5efe3;
-  color: #2c241b;
-}
-.nh-reader-paper.theme-jade {
-  background: #dce7dc;
-  color: #1f2e22;
-}
-.nh-reader-edit-wrap {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  padding: 14px;
-  gap: 10px;
-}
-.nh-edit-footer {
-  display: flex;
-  justify-content: flex-end;
 }
 
 /* Modals */
@@ -2498,10 +2696,18 @@ onMounted(async () => {
   border-color: #f7dfaa;
   box-shadow: 0 0 18px rgba(216, 177, 110, 0.28);
 }
-.nh-hall-card img {
+.nh-hall-cover {
   width: 100%;
   aspect-ratio: 3 / 4;
+  overflow: hidden;
+}
+.nh-hall-card img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   object-fit: cover;
+  display: block;
 }
 .nh-hall-info {
   padding: 9px 10px;

@@ -138,20 +138,40 @@ def offline_hub():
         yield root, cfg, db, app_mod, runner
 
 
-async def request_json(app, path, body, headers, jar=None, *, method=None):
-    """Only the ASGI HTTP scope is driven: no server socket, lifespan, or proxy."""
+async def request_raw(app, path, body=None, headers=None, jar=None, *, method=None, host=None, raw_path_override=None):
+    """Drive the ASGI HTTP protocol directly and return (status, response_headers, raw_bytes)."""
     method = method or ("GET" if body is None else "POST")
-    raw = b"" if body is None else json.dumps(body).encode("utf-8")
-    req = Request("http://hub.test" + path, headers=headers, method=method)
+    if isinstance(body, (bytes, bytearray)):
+        raw = bytes(body)
+    elif body is None:
+        raw = b""
+    else:
+        raw = json.dumps(body).encode("utf-8")
+    req = Request("http://hub.test" + path, headers=dict(headers or {}), method=method)
     if jar is not None:
         jar.add_cookie_header(req)
-    if body is not None:
+    if body is not None and not isinstance(body, (bytes, bytearray)):
         req.add_header("Content-Type", "application/json")
     url = urlsplit(req.full_url)
-    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
-             "method": method, "scheme": "http", "server": ("hub.test", 80), "client": ("testclient", 1),
-             "path": unquote(url.path), "raw_path": url.path.encode("ascii"), "query_string": url.query.encode("ascii"),
-             "headers": [(k.lower().encode("ascii"), v.encode("latin1")) for k, v in req.header_items()]}
+    asgi_headers = [(k.lower().encode("ascii"), v.encode("latin1")) for k, v in req.header_items()]
+    if host is not None:
+        asgi_headers = [(k, v) for k, v in asgi_headers if k != b"host"]
+        asgi_headers.append((b"host", host.encode("latin1")))
+    decoded_path = unquote(raw_path_override) if raw_path_override is not None else unquote(url.path)
+    raw_path_bytes = (raw_path_override if raw_path_override is not None else url.path).encode("ascii")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "server": ("hub.test", 80),
+        "client": ("testclient", 1),
+        "path": decoded_path,
+        "raw_path": raw_path_bytes,
+        "query_string": url.query.encode("ascii"),
+        "headers": asgi_headers,
+    }
     sent = False
     response = bytearray()
     response_headers = Message()
@@ -160,7 +180,7 @@ async def request_json(app, path, body, headers, jar=None, *, method=None):
     async def receive():
         nonlocal sent
         if sent:
-            await asyncio.Event().wait()  # connected client until the app finishes its response
+            await asyncio.Event().wait()
         sent = True
         return {"type": "http.request", "body": raw}
 
@@ -177,4 +197,10 @@ async def request_json(app, path, body, headers, jar=None, *, method=None):
     if jar is not None:
         with addinfourl(BytesIO(), response_headers, req.full_url, status) as result:
             jar.extract_cookies(result, req)
+    return status, response_headers, bytes(response)
+
+
+async def request_json(app, path, body, headers, jar=None, *, method=None):
+    """Only the ASGI HTTP scope is driven: no server socket, lifespan, or proxy."""
+    status, _hdrs, response = await request_raw(app, path, body, headers, jar=jar, method=method)
     return status, json.loads(response) if response else {}

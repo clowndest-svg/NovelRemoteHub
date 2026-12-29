@@ -321,7 +321,7 @@ export function createAudioCueController(atT) {
   let movedAway = false;
 
   return {
-    update(t, { active = true, soundEnabled = false } = {}) {
+    update(t, { active = true, soundEnabled = false, audioReady = true } = {}) {
       const pos = clamp01(t);
       if (threshold > 0) {
         if (pos < threshold) {
@@ -329,6 +329,9 @@ export function createAudioCueController(atT) {
           return false;
         }
         if (active && armed && pos >= threshold) {
+          if (soundEnabled && !audioReady) {
+            return false;
+          }
           armed = false;
           return Boolean(soundEnabled);
         }
@@ -343,6 +346,9 @@ export function createAudioCueController(atT) {
         movedAway = false;
       }
       if (active && soundEnabled && armed && pos <= 0.02) {
+        if (!audioReady) {
+          return false;
+        }
         armed = false;
         return true;
       }

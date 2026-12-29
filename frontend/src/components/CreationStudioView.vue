@@ -507,10 +507,13 @@ async function publishDraft() {
 const novels = ref([]), loadingNovels = ref(false);
 const novelOptions = computed(() => novels.value.map(n => ({ value: n.book_id, label: n.title, detail: `${n.chapter_count || 0} 章` })));
 const blankForm = () => ({ series_id: '', source_book_id: '', title: '', subtitle: '', first_vol_title: '第一卷：序章', first_vol_summary: '', chapter_file: '' });
+const blankAutoDerived = () => ({ series_id: '', title: '', subtitle: '', first_vol_summary: '' });
 const form = reactive(blankForm());
+const autoDerived = reactive(blankAutoDerived());
 async function openNewSeries() {
   const seq = ++dialogSeq;
   Object.assign(form, blankForm());
+  Object.assign(autoDerived, blankAutoDerived());
   dialogError.value = '';
   novels.value = [];
   loadingNovels.value = true;
@@ -524,10 +527,18 @@ async function openNewSeries() {
 function onSelectSourceNovel() {
   const n = novels.value.find(item => item.book_id === form.source_book_id);
   if (!n) return;
-  if (!form.title) form.title = n.title + '·漫改版';
-  if (!form.series_id) form.series_id = 'novel_' + Math.abs(Array.from(n.book_id).reduce((a, c) => ((a << 5) - a + c.charCodeAt(0)) | 0, 0));
-  if (!form.subtitle) form.subtitle = `改编自《${n.title}》`;
-  if (!form.first_vol_summary) form.first_vol_summary = (n.description || '').slice(0, 200);
+  const derived = {
+    title: n.title + '·漫改版',
+    series_id: 'novel_' + Math.abs(Array.from(n.book_id).reduce((a, c) => ((a << 5) - a + c.charCodeAt(0)) | 0, 0)),
+    subtitle: `改编自《${n.title}》`,
+    first_vol_summary: (n.description || '').slice(0, 200)
+  };
+  for (const key of Object.keys(derived)) {
+    if (!form[key] || form[key] === autoDerived[key]) {
+      form[key] = derived[key];
+      autoDerived[key] = derived[key];
+    }
+  }
   form.chapter_file = n.recent_chapters?.[0]?.chapter_file || '';
 }
 async function submitNewSeries() {
@@ -536,7 +547,9 @@ async function submitNewSeries() {
   dialogError.value = '';
   try {
     const data = await requestJson('/api/series/create', jsonPost(form));
-    selectSeries(data.series.series_id);
+    const createdId = data?.series?.series_id || form.series_id;
+    resetDialog();
+    if (createdId) selectSeries(createdId);
     emit('refresh-series');
   } catch (err) { dialogError.value = `建档失败：${err.message}`; }
   finally { saving.value = false; }

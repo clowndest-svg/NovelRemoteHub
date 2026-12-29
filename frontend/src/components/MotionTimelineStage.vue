@@ -75,10 +75,11 @@
             type="button"
             class="timeline-action-btn is-hold"
             :class="{ 'is-holding': holding }"
-            @pointerdown.prevent="startHold"
+            @pointerdown.prevent="startHold($event)"
             @pointerup="cancelHold"
             @pointercancel="cancelHold"
-            @pointerleave="cancelHold"
+            @lostpointercapture="cancelHold"
+            @contextmenu.prevent
             @keydown="onHoldKeyDown"
             @keyup="onHoldKeyUp"
             @blur="cancelHold"
@@ -100,7 +101,7 @@
     <div v-else class="pending-art-card">
       <div class="pending-badge">第 {{ page?.page_number }} 幕 · 待绘制多格分镜</div>
       <h3 class="font-serif-tang pending-title">{{ page?.title }}</h3>
-      <p class="pending-prompt">{{ page?.prompt }}</p>
+      <p class="pending-prompt">{{ page?.prompt || "本幕分镜正在制作校样中，发布后即可观看完整画页。" }}</p>
       <div class="pending-hint">画页尚未发布，可先查看分镜文字。</div>
     </div>
   </div>
@@ -287,9 +288,12 @@ function stepHold() {
   }
 }
 
-function startHold() {
+function startHold(event) {
   if (holding.value || timeline.value?.interaction?.trigger !== "hold") return;
   cancelHold();
+  if (event?.pointerId !== undefined) {
+    try { event.currentTarget?.setPointerCapture?.(event.pointerId); } catch {}
+  }
   holding.value = true;
   holdProgress.value = 0;
   holdStartTime = nowMs();
@@ -386,7 +390,8 @@ watch(
     if (!audioController || !timeline.value?.audio || typeof t !== "number") return;
     const shouldPlay = audioController.update(t, {
       active: Boolean(isActive && !isForcedStatic),
-      soundEnabled: Boolean(soundOn)
+      soundEnabled: Boolean(soundOn),
+      audioReady: Boolean(audioUrl)
     });
     if (shouldPlay && audioUrl) {
       playCueAudio(audioUrl, timeline.value.audio.gain);
@@ -669,6 +674,8 @@ onBeforeUnmount(() => {
 .timeline-action-btn.is-hold {
   background: #2b2116;
   color: #f6e7cb;
+  touch-action: none;
+  -webkit-touch-callout: none;
 }
 
 .hold-fill {

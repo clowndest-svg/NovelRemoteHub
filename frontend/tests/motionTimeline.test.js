@@ -210,4 +210,15 @@ test('runway progress, viewport sampling window, and audio cue re-arming behave 
   assert.equal(zeroCue.update(0.01, { active: true, soundEnabled: true }), false);
   assert.equal(zeroCue.update(0.1, { active: true, soundEnabled: true }), false);
   assert.equal(zeroCue.update(0, { active: true, soundEnabled: true }), true);
+
+  // Late audio Blob arrival: crossing threshold while audioReady=false preserves armed state
+  const lateCue = createAudioCueController(0.5);
+  assert.equal(lateCue.update(0.6, { active: true, soundEnabled: true, audioReady: false }), false);
+  assert.equal(lateCue.update(0.6, { active: true, soundEnabled: true, audioReady: true }), true);
+  assert.equal(lateCue.update(0.65, { active: true, soundEnabled: true, audioReady: true }), false);
+
+  const lateZeroCue = createAudioCueController(0);
+  assert.equal(lateZeroCue.update(0, { active: true, soundEnabled: true, audioReady: false }), false);
+  assert.equal(lateZeroCue.update(0, { active: true, soundEnabled: true, audioReady: true }), true);
+  assert.equal(lateZeroCue.update(0, { active: true, soundEnabled: true, audioReady: true }), false);
 });

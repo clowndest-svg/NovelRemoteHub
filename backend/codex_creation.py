@@ -12,7 +12,7 @@ from pathlib import Path
 from backend import comic_agent
 from backend.comic_publication import (
     ACTIVE_EDITION, CODEX_RECEIPT, IMAGE_FILE, MANIFEST, POLICY, RECEIPT, active_edition, inspect_draft, load_json,
-    plain_path, publish_draft, publish_edition, published_files, require_publication, write_json,
+    pick_cover, plain_path, publish_draft, publish_edition, published_files, require_publication, write_json,
 )
 from backend.comic_timeline import SCHEMA, timeline_assets
 from backend.config import COMICS_DIR, IS_CLOUD, NOVELS_DIR, TASKS_DIR, WORKSPACE_ROOT, assert_in_creation_workspace
@@ -187,7 +187,7 @@ def get_creation_state(series_id="changan_fox"):
                 dispatch.update(dispatch_message=str(exc))
     busy = _codex(task) and task.get("status") in _OPEN or task.get("status") == "review_ready"
     return {"series_id": series_id, "series_title": series_row["title"] if series_row else series_id,
-            "engine": comic_agent.ENGINE, "has_cover": any((series / n).is_file() for n in ("cover.png", "cover.webp")),
+            "engine": comic_agent.ENGINE, "has_cover": pick_cover(series) is not None,
             "agent_busy": bool(busy), "agent_lock": {"busy": bool(busy), "owner": task.get("series_id") if busy else ""},
             "is_cloud": IS_CLOUD, "workspace_root": str(WORKSPACE_ROOT), "workspace_locked": True,
             "dispatch": dispatch, "desktop_dispatch": not IS_CLOUD, "redis_mode": redis_mgr.mode, "volumes": vols,
@@ -238,12 +238,11 @@ def _prepare_workspace(draft, task, outline, meta, state):
             file = f"source-{index:02d}.md"
             (refs / file).write_text(body, encoding="utf-8")
             context["source_chapters"].append({"chapter_file": chapter, "reference_file": f"references/{file}"})
-    for name in ("cover.png", "cover.webp"):
-        cover = _checked(series / name)
-        if cover.is_file():
-            refs.mkdir(exist_ok=True)
-            shutil.copyfile(cover, refs / name)
-            break
+    cover = pick_cover(series)
+    if cover is not None:
+        cover = _checked(cover)
+        refs.mkdir(exist_ok=True)
+        shutil.copyfile(cover, refs / cover.name)
     prior = next((v for v in reversed(state["volumes"]) if v["volume_number"] < task["volume_number"] and v["status"] == "completed"), None)
     if prior:
         older = _checked(series / _component(prior["vol_dir"]))

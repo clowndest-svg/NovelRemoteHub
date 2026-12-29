@@ -23,16 +23,18 @@ async function setupReader(t, request) {
   globalThis.document = document;
   t.after(() => { if (original === undefined) delete globalThis.document; else globalThis.document = original; });
   let reader;
+  let exposed = {};
   await renderToString(createSSRApp({ setup() {
-    reader = Reader.setup({ chapters, currentChapter: chapters[0], initialContent: 'first', chapterProgress: {},
-      fetchChapterContent: (ch) => requestChapter(request, 'test', ch.filename) },
-      { emit: (...args) => events.push(args), expose() {} });
+    reader = Reader.setup({ bookId: 'test', chapters, currentChapter: chapters[0], initialContent: 'first', chapterProgress: {},
+      fetchChapterContent: (ch) => requestChapter(request, 'test', ch.filename),
+      saveChapterContent: request.saveChapterContent || null },
+      { emit: (...args) => events.push(args), expose(api) { exposed = api || {}; } });
     return () => null;
   } }));
   reader.measureBoxRef.value = { scrollHeight: 12, appendChild() {} };
   reader.stageSize.height = 320;
   reader.paginateChapter(chapters[0]);
-  return { reader, chapters, events };
+  return { reader, exposed, chapters, events };
 }
 
 const ok = content => ({ ok: true, json: async () => ({ content }) });
@@ -156,4 +158,210 @@ test('Escape：每次按下只关一层，长按、已处理的事件及原生�
   assert.deepEqual(events, []);
   reader.onRootKeyDown(esc());
   assert.deepEqual(events, [['close']]);
+});
+
+test('编辑保存：失败时留在编辑态保住草稿；成功后先退编辑待舞台挂载再重分页并清暂存', async t => {
+  let shouldSucceed = false;
+  const req = async () => ok('first');
+  req.saveChapterContent = async ({ content }) => {
+    if (!shouldSucceed) return { ok: false };
+    return { ok: true, audit: { score: 98 }, saved: content };
+  };
+  const { reader } = await setupReader(t, req);
+  await reader.enterEditMode();
+  assert.equal(reader.editingChapter.value, true);
+  // Simulate v-if="editingChapter" unmounting the reading stage DOM
+  reader.measureBoxRef.value = null;
+  reader.draftContent.value = 'edited body content';
+
+  // Failed save must NOT exit edit mode or lose draft
+  await reader.handleSaveEdit();
+  assert.equal(reader.editingChapter.value, true);
+  assert.equal(reader.draftContent.value, 'edited body content');
+  assert.equal(reader.currentPages.value[0].chunks[0].text, 'first');
+
+  // Re-attach stage box when editingChapter flips back to false (simulating v-else mount on nextTick)
+  shouldSucceed = true;
+  const saving = reader.handleSaveEdit();
+  reader.measureBoxRef.value = { scrollHeight: 12, appendChild() {} };
+  await saving;
+  assert.equal(reader.editingChapter.value, false);
+  assert.equal(reader.currentPages.value[0].chunks[0].text, 'edited body content');
+});
+
+test('applyChapterContent：异步智审返回按精确文件名更新，绝不串写已翻到的其他章节', async t => {
+  const { reader, exposed, chapters } = await setupReader(t, async () => ok('second chapter text'));
+  await reader.selectChapterFromToc(chapters[1]);
+  assert.equal(reader.activeChapter.value.filename, 'b.md');
+  assert.equal(reader.currentPages.value[0].chunks[0].text, 'second chapter text');
+
+  // Late autofix result for chapter a.md arrives while user is reading b.md
+  exposed.applyChapterContent('a.md', 'autofixed first chapter', { score: 96 });
+  assert.equal(reader.activeChapter.value.filename, 'b.md');
+  assert.equal(reader.currentPages.value[0].chunks[0].text, 'second chapter text');
+
+  // Current chapter autofix updates b.md in place
+  exposed.applyChapterContent('b.md', 'autofixed second chapter', { score: 99 });
+  assert.equal(reader.currentPages.value[0].chunks[0].text, 'autofixed second chapter');
+
+  // Switching back to a.md renders the autofixed content for a.md
+  await reader.selectChapterFromToc(chapters[0]);
+  assert.equal(reader.currentPages.value[0].chunks[0].text, 'autofixed first chapter');
+});
+
+test('翻页定时器与 ResizeObserver：切章/卸载取消未完成翻页定时器；舞台重建自动重绑观察器', async t => {
+  const observed = [], unobserved = [];
+  const prevRO = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    observe(el) { observed.push(el); }
+    unobserve(el) { unobserved.push(el); }
+    disconnect() {}
+  };
+  t.after(() => { if (prevRO === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = prevRO; });
+
+  const { reader, chapters } = await setupReader(t, async () => ok('chapter two'));
+  const stage1 = { getBoundingClientRect: () => ({ width: 400, height: 640 }) };
+  const stage2 = { getBoundingClientRect: () => ({ width: 420, height: 640 }) };
+  reader.pagedStageRef.value = stage1;
+  reader.bindPagedStageObserver(stage1, null);
+  assert.equal(observed.at(-1), stage1);
+
+  reader.pagedStageRef.value = null;
+  reader.bindPagedStageObserver(null, stage1);
+  assert.equal(unobserved.at(-1), stage1);
+
+  reader.pagedStageRef.value = stage2;
+  reader.bindPagedStageObserver(stage2, null);
+  assert.equal(observed.at(-1), stage2);
+
+  // Cancel in-flight turn animation before its 240ms timer fires
+  let turnCallback = null;
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms) => {
+    if (ms === 240) { turnCallback = fn; return 999; }
+    return realSetTimeout(fn, ms);
+  };
+  t.after(() => { globalThis.setTimeout = realSetTimeout; });
+
+  await reader.animateTurn('next');
+  assert.equal(typeof turnCallback, 'function');
+  reader.cancelTurnAnimation();
+  turnCallback();
+  // Cancelled turn timer must NOT flip activeChapter to b.md
+  assert.equal(reader.activeChapter.value.filename, 'a.md');
+  assert.equal(chapters[1].filename, 'b.md');
+});
+
+test('TTS 状态机：cancel 触发旧 utterance onerror(interrupted) 或 onend 不中断新段朗读', async t => {
+  const spoken = [];
+  let activeUtter = null;
+  const prevSynth = globalThis.speechSynthesis;
+  const prevUtter = globalThis.SpeechSynthesisUtterance;
+  globalThis.SpeechSynthesisUtterance = class {
+    constructor(text) { this.text = text; this.rate = 1; this.lang = 'zh-CN'; }
+  };
+  globalThis.speechSynthesis = {
+    cancel() {
+      const stale = activeUtter;
+      activeUtter = null;
+      if (stale) {
+        stale.onerror?.({ error: 'interrupted' });
+        stale.onend?.();
+      }
+    },
+    speak(u) {
+      activeUtter = u;
+      spoken.push(u);
+    }
+  };
+  t.after(() => {
+    if (prevSynth === undefined) delete globalThis.speechSynthesis; else globalThis.speechSynthesis = prevSynth;
+    if (prevUtter === undefined) delete globalThis.SpeechSynthesisUtterance; else globalThis.SpeechSynthesisUtterance = prevUtter;
+  });
+
+  const { reader, exposed } = await setupReader(t, async () => ok('p1\n\np2\n\np3'));
+  exposed.applyChapterContent('a.md', '第一段正文\n\n第二段正文\n\n第三段正文');
+  reader.toggleTts();
+  assert.equal(reader.ttsPlaying.value, true);
+  assert.equal(spoken.at(-1).text, '第一段正文');
+
+  // Changing TTS rate cancels the first utterance (firing interrupted + stale onend) and restarts paragraph 0
+  reader.setTtsRate(1.5);
+  assert.equal(reader.ttsPlaying.value, true);
+  assert.equal(reader.ttsState.paraIdx, 0);
+  assert.equal(spoken.at(-1).rate, 1.5);
+
+  // Finishing current utterance advances cleanly to paragraph 1
+  spoken.at(-1).onend();
+  assert.equal(reader.ttsPlaying.value, true);
+  assert.equal(reader.ttsState.paraIdx, 1);
+  assert.equal(spoken.at(-1).text, '第二段正文');
+
+  // Real non-cancel synthesis failure stops TTS
+  spoken.at(-1).onerror({ error: 'audio-hardware' });
+  assert.equal(reader.ttsPlaying.value, false);
+});
+
+test('Pointer capture 与翻页 rAF 竞态防护：pointerup 后自动派发的 lostpointercapture 不打断翻页亦不锁死状态机', async t => {
+  const { reader } = await setupReader(t, async () => ok('second chapter body'));
+  reader.pagedStageRef.value = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 640 }) };
+
+  const rafQueue = [];
+  const timerQueue = [];
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+  globalThis.cancelAnimationFrame = (id) => { if (rafQueue[id - 1]) rafQueue[id - 1] = null; };
+  globalThis.setTimeout = (fn, ms) => {
+    if (ms === 240 || ms === 220 || ms === 200) { timerQueue.push(fn); return timerQueue.length + 100; }
+    return realSetTimeout(fn, ms);
+  };
+  t.after(() => {
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = prevRaf;
+    if (prevCancelRaf === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.setTimeout = realSetTimeout;
+  });
+
+  // 1. Tap right 30% zone: pointerdown (captures pointer) -> pointerup (starts animateTurn) -> browser fires lostpointercapture
+  let capturedId = null;
+  const target = { setPointerCapture(id) { capturedId = id; } };
+  await reader.onPagedPointerDown({ pointerId: 7, button: 0, clientX: 360, clientY: 200, currentTarget: target });
+  assert.equal(capturedId, 7);
+  await reader.onPagedPointerUp({ pointerId: 7, button: 0, clientX: 360, clientY: 200, currentTarget: target });
+  reader.onPagedLostPointerCapture();
+
+  // Wait microtasks for async animateTurn (ensureChapterLoaded + nextTick)
+  await new Promise((r) => setImmediate(r));
+  for (const cb of rafQueue.splice(0)) cb?.();
+  assert.equal(reader.isTransitionAnimating.value, true);
+  assert.equal(timerQueue.length, 1);
+
+  // 240ms completion timer commits turn to b.md and unlocks isTransitionAnimating!
+  timerQueue.shift()();
+  assert.equal(reader.activeChapter.value.filename, 'b.md');
+  assert.equal(reader.isTransitionAnimating.value, false);
+  assert.equal(reader.transitionDir.value, '');
+
+  // 2. Active drag interrupted by system lostpointercapture resets dragState without starting turn
+  await reader.onPagedPointerDown({ pointerId: 9, button: 0, clientX: 320, clientY: 200, currentTarget: target });
+  reader.onPagedPointerMove({ pointerId: 9, clientX: 250, clientY: 202 });
+  assert.equal(reader.dragState.active, true);
+  reader.onPagedLostPointerCapture();
+  assert.equal(reader.dragState.active, false);
+  assert.equal(reader.isTransitionAnimating.value, false);
+
+  // 3. If cancelTurnAnimation() runs before queued rAF fires, stale rAF must NOT lock isTransitionAnimating to true
+  const turningBack = reader.animateTurn('prev');
+  await turningBack;
+  reader.cancelTurnAnimation();
+  for (const cb of rafQueue.splice(0)) cb?.();
+  assert.equal(reader.isTransitionAnimating.value, false);
+  assert.equal(reader.transitionDir.value, '');
+
+  // 4. Center tap after turn cleanly opens HUD
+  await reader.onPagedPointerDown({ pointerId: 8, button: 0, clientX: 200, clientY: 200, currentTarget: target });
+  await reader.onPagedPointerUp({ pointerId: 8, button: 0, clientX: 200, clientY: 200, currentTarget: target });
+  reader.onPagedLostPointerCapture();
+  assert.equal(reader.showHud.value, true);
 });

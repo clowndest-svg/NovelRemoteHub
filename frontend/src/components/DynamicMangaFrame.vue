@@ -21,7 +21,7 @@
       <!-- Layer 2: Localized Dynamic Lighting Pools -->
       <div class="lighting-layer" :class="`light-${motion.light_effect || 'lantern_flicker'}`"></div>
 
-      <!-- Layer 3: Real-time 60fps Scene-Aware Canvas (Flames, Well Mist, Fox Fire, Fireworks, Depth Snow) -->
+      <!-- Layer 3: Real-time Scene-Aware Canvas (Shared rAF + Offscreen Glow Sprites) -->
       <canvas ref="canvasRef" class="particle-canvas"></canvas>
 
       <!-- Layer 4: Animated Manga Dialogue Speech Bubbles -->
@@ -39,15 +39,80 @@
       </div>
     </template>
 
-    <!-- Fallback Card when page is still queued for GPT drawing -->
+    <!-- Fallback Card when page is still queued for drawing -->
     <div v-else class="pending-art-card">
-      <div class="pending-badge">第 {{ page.page_number }} 幕 · 待GPT绘制多格分镜</div>
+      <div class="pending-badge">第 {{ page.page_number }} 幕 · 待绘制多格分镜</div>
       <h3 class="font-serif-tang pending-title">{{ page.title }}</h3>
-      <p class="pending-prompt">{{ page.prompt }}</p>
+      <p class="pending-prompt">{{ page.prompt || "本幕分镜正在制作校样中，发布后即可观看完整画页。" }}</p>
       <div class="pending-hint">画页尚未发布，可先查看分镜文字。</div>
     </div>
   </div>
 </template>
+
+<script>
+// Shared single-rAF scheduler & cached offscreen radial glow sprites across all webtoon frames
+const activeFrameCallbacks = new Set();
+let sharedRafId = null;
+let lastSharedNow = 0;
+const glowSpriteCache = new Map();
+
+function tickSharedFrames(now) {
+  sharedRafId = null;
+  if (activeFrameCallbacks.size === 0 || (typeof document !== "undefined" && document.hidden)) {
+    lastSharedNow = 0;
+    return;
+  }
+  const dt = lastSharedNow > 0 ? Math.min(0.05, Math.max(0.004, (now - lastSharedNow) / 1000)) : 0.016;
+  lastSharedNow = now;
+  for (const cb of activeFrameCallbacks) {
+    cb(dt);
+  }
+  if (activeFrameCallbacks.size > 0 && typeof requestAnimationFrame === "function") {
+    sharedRafId = requestAnimationFrame(tickSharedFrames);
+  }
+}
+
+function registerSharedFrame(cb) {
+  activeFrameCallbacks.add(cb);
+  if (sharedRafId === null && typeof requestAnimationFrame === "function") {
+    lastSharedNow = 0;
+    sharedRafId = requestAnimationFrame(tickSharedFrames);
+  }
+}
+
+function unregisterSharedFrame(cb) {
+  activeFrameCallbacks.delete(cb);
+  if (activeFrameCallbacks.size === 0 && sharedRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(sharedRafId);
+    sharedRafId = null;
+    lastSharedNow = 0;
+  }
+}
+
+function getGlowSprite(rgb) {
+  if (typeof document === "undefined") return null;
+  let sprite = glowSpriteCache.get(rgb);
+  if (sprite) return sprite;
+  const size = 32;
+  const half = size / 2;
+  const c = document.createElement("canvas");
+  c.width = size;
+  c.height = size;
+  const gCtx = c.getContext("2d");
+  if (!gCtx) return null;
+  const grad = gCtx.createRadialGradient(half, half, 1, half, half, half);
+  grad.addColorStop(0, `rgba(${rgb}, 1)`);
+  grad.addColorStop(0.35, `rgba(${rgb}, 0.55)`);
+  grad.addColorStop(1, `rgba(${rgb}, 0)`);
+  gCtx.fillStyle = grad;
+  gCtx.beginPath();
+  gCtx.arc(half, half, half, 0, Math.PI * 2);
+  gCtx.fill();
+  if (glowSpriteCache.size > 16) glowSpriteCache.clear();
+  glowSpriteCache.set(rgb, c);
+  return c;
+}
+</script>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -63,15 +128,23 @@ const props = defineProps({
   animTick: { type: Number, default: 0 }
 });
 
-const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const reducedMotion =
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
 const stageRef = ref(null);
 const canvasRef = ref(null);
 const tilt = ref({ x: 0, y: 0 });
-let rafId = null;
+const inViewport = ref(true);
+
 let particles = [];
 let localizedSparks = [];
 let mistPuffs = [];
 let tClock = 0;
+let logicalW = 640;
+let logicalH = 850;
+let resizeObserver = null;
+let intersectionObserver = null;
 
 const motion = computed(() => ({
   camera: "still",
@@ -85,33 +158,9 @@ const motion = computed(() => ({
 }));
 
 const bubbles = computed(() => props.page.bubbles || []);
-
-const effectBadge = computed(() => {
-  const zones = motion.value.effect_zones || [];
-  const hasFlame = zones.some((z) => z.type === "flame");
-  const hasSteam = zones.some((z) => z.type === "steam" || z.type === "smoke");
-  const hasSpirit = zones.some((z) => z.type === "spirit_wisp");
-  const hasFw = zones.some((z) => z.type === "fireworks");
-  const tags = [];
-  if (hasFlame) tags.push("火焰光影");
-  if (hasSteam) tags.push("雾气升腾");
-  if (hasSpirit) tags.push("灵气微焰");
-  if (hasFw) tags.push("除夕烟花");
-  const ptMap = {
-    snow: "飘雪",
-    embers: "火星",
-    fireflies_warm: "暖尘",
-    fox_spirit: "狐灵",
-    petals: "落花",
-    dust_gold: "金辉",
-    rain: "细雨"
-  };
-  tags.push(ptMap[motion.value.particle_type] || "光影");
-  return tags.join(" · ");
-});
+const shouldAnimate = computed(() => Boolean(props.active && (props.mode !== "webtoon" || inViewport.value)));
 
 const parallaxStyle = computed(() => {
-  // Subtle micro-tilt only (never crops heads!)
   const depth = Math.min(8, Number(motion.value.parallax_depth || 6));
   return {
     transform: `perspective(1400px) rotateX(${tilt.value.y * -0.15}deg) rotateY(${tilt.value.x * 0.15}deg) translate3d(${tilt.value.x * depth}px, ${tilt.value.y * depth}px, 0)`
@@ -137,7 +186,7 @@ const cameraStyle = computed(() => {
   const animName = camMap[cam] || "none";
   const dur = Math.max(3000, (motion.value.duration_ms || 6000) / Math.max(0.4, props.speedMultiplier));
   return {
-    animationName: props.active ? animName : "none",
+    animationName: shouldAnimate.value ? animName : "none",
     animationDuration: `${dur}ms`,
     animationTimingFunction: "ease-in-out",
     animationIterationCount: "infinite",
@@ -170,6 +219,7 @@ function bubbleStyle(b, idx) {
 function onMouseMove(e) {
   if (!stageRef.value) return;
   const rect = stageRef.value.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
   const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
   const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
   tilt.value = { x: nx, y: ny };
@@ -210,7 +260,6 @@ function drawFlameZone(ctx, cx, cy, rad, colorMode, t) {
   const flicker = 0.86 + 0.14 * Math.sin(t * 7.3 + cx) + 0.08 * Math.cos(t * 13.1);
   const sway = Math.sin(t * 4.5 + cy) * (rad * 0.14);
 
-  // 1. Additive Radial Light Halo illuminating surrounding artwork
   ctx.save();
   ctx.globalCompositeOperation = "screen";
   const haloR = rad * 3.4 * flicker;
@@ -229,7 +278,6 @@ function drawFlameZone(ctx, cx, cy, rad, colorMode, t) {
   ctx.arc(cx, cy, haloR, 0, Math.PI * 2);
   ctx.fill();
 
-  // 2. Organic Swaying Flame Tongue
   const fh = rad * 1.15 * flicker;
   const fw = rad * 0.42;
   ctx.beginPath();
@@ -266,11 +314,8 @@ function drawSpiritWisp(ctx, cx, cy, rad, colorMode, t) {
   ctx.arc(cx, cy, rad * 2.2 * pulse, 0, Math.PI * 2);
   ctx.fill();
 
-  // Flowing wisp curl
-  ctx.strokeStyle = `rgba(${rgb}, 0.45)`;
+  ctx.strokeStyle = `rgba(${rgb}, 0.55)`;
   ctx.lineWidth = 2.2;
-  ctx.shadowBlur = 12;
-  ctx.shadowColor = `rgba(${rgb}, 0.9)`;
   ctx.beginPath();
   for (let i = 0; i <= 14; i++) {
     const prog = i / 14;
@@ -303,25 +348,176 @@ function drawFireworks(ctx, cx, cy, rad, t) {
   ctx.restore();
 }
 
-function startParticles() {
-  stopParticles();
-  if (!props.active || !canvasRef.value || reducedMotion.matches || document.hidden) return;
+function syncCanvasResolution() {
+  const stage = stageRef.value;
   const canvas = canvasRef.value;
+  if (!stage || !canvas) return null;
+  const cssW = Math.max(1, stage.clientWidth || 640);
+  const cssH = Math.max(1, stage.clientHeight || 850);
+  const dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2);
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  const prevW = logicalW;
+  const prevH = logicalH;
+  logicalW = cssW;
+  logicalH = cssH;
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+    if (prevW > 0 && prevH > 0 && particles.length > 0) {
+      const rx = cssW / prevW;
+      const ry = cssH / prevH;
+      for (const p of particles) {
+        p.x *= rx;
+        p.y *= ry;
+      }
+    }
+  }
   const ctx = canvas.getContext("2d");
+  if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return ctx;
+}
+
+function stepParticlesFrame(dt) {
+  if (!shouldAnimate.value || !canvasRef.value) return;
+  const ctx = canvasRef.value.getContext("2d");
   if (!ctx) return;
 
-  const resize = () => {
-    if (!stageRef.value || !canvasRef.value) return;
-    canvas.width = stageRef.value.clientWidth || 640;
-    canvas.height = stageRef.value.clientHeight || 850;
-  };
-  resize();
+  const speed = Math.max(0.5, props.speedMultiplier);
+  const frameScale = (dt / 0.016) * speed;
+  tClock += dt * speed;
+  const w = logicalW;
+  const h = logicalH;
+  ctx.clearRect(0, 0, w, h);
+
+  const activeZones = motion.value.effect_zones || [];
+  for (const z of activeZones) {
+    const cx = (z.x / 100) * w;
+    const cy = (z.y / 100) * h;
+    const rad = (z.radius || 32) * (w / 720);
+    if (z.type === "flame") {
+      drawFlameZone(ctx, cx, cy, rad, z.color || "warm", tClock);
+    } else if (z.type === "spirit_wisp") {
+      drawSpiritWisp(ctx, cx, cy, rad, z.color || "crimson", tClock);
+    } else if (z.type === "fireworks") {
+      drawFireworks(ctx, cx, cy, rad, tClock);
+    }
+  }
+
+  for (const sp of localizedSparks) {
+    sp.life += 0.012 * frameScale;
+    if (sp.life > 1) {
+      sp.life = 0;
+      sp.ox = (Math.random() - 0.5) * (sp.rad * 0.4);
+    }
+    const sx = (sp.zx / 100) * w + sp.ox + Math.sin(tClock * 4 + sp.life * 6) * 5;
+    const sy = (sp.zy / 100) * h - sp.life * (sp.rad * 2.1);
+    const a = Math.sin(sp.life * Math.PI) * 0.85;
+    ctx.fillStyle = `rgba(255, 200, 95, ${a})`;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  for (const mf of mistPuffs) {
+    mf.life += 0.0055 * frameScale;
+    if (mf.life > 1) {
+      mf.life = 0;
+      mf.ox = (Math.random() - 0.5) * (mf.rad * 0.45);
+    }
+    const mx = (mf.zx / 100) * w + mf.ox + Math.sin(tClock * 1.8 + mf.life * 5) * 9;
+    const my = (mf.zy / 100) * h - mf.life * (mf.rad * 2.2);
+    const mr = mf.rad * 0.45 * (0.6 + mf.life * 0.8);
+    const a = Math.sin(mf.life * Math.PI) * 0.24;
+    const g = ctx.createRadialGradient(mx, my, 2, mx, my, mr);
+    if (mf.color === "crimson") {
+      g.addColorStop(0, `rgba(255, 110, 128, ${a})`);
+      g.addColorStop(1, "rgba(255, 80, 100, 0)");
+    } else if (mf.color === "dark") {
+      g.addColorStop(0, `rgba(90, 85, 82, ${a * 1.25})`);
+      g.addColorStop(1, "rgba(50, 48, 46, 0)");
+    } else {
+      g.addColorStop(0, `rgba(240, 245, 255, ${a})`);
+      g.addColorStop(1, "rgba(240, 245, 255, 0)");
+    }
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(mx, my, mr, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   const type = motion.value.particle_type || "snow";
-  const count = Math.min(85, Math.max(8, Number(motion.value.particle_density || 32)));
-  particles = Array.from({ length: count }, () => spawnParticle(canvas.width, canvas.height, type));
+  for (let i = 0; i < particles.length; i++) {
+    const p = particles[i];
+    p.phase += 0.025 * frameScale;
+    p.x += (p.vx + (type === "snow" || type === "petals" ? Math.sin(p.phase) * 0.35 : 0)) * frameScale;
+    p.y += p.vy * frameScale;
 
-  // Pre-seed localized rising sparks & mist puffs for effect_zones
+    if (p.y > h + 20) {
+      p.y = -15;
+      p.x = Math.random() * w;
+    } else if (p.y < -20) {
+      p.y = h + 15;
+      p.x = Math.random() * w;
+    }
+    if (p.x > w + 20) p.x = -15;
+    if (p.x < -20) p.x = w + 15;
+
+    if (type === "snow") {
+      ctx.fillStyle = `rgba(248, 251, 255, ${p.alpha * 0.78})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === "embers" || type === "fireflies_warm" || type === "dust_gold" || type === "fox_spirit") {
+      const glow =
+        type === "fox_spirit"
+          ? motion.value.light_effect === "blue_fox_fire"
+            ? "102, 204, 255"
+            : "255, 118, 136"
+          : type === "dust_gold"
+          ? "244, 217, 163"
+          : "255, 178, 86";
+      const alpha = type === "fox_spirit" ? p.alpha : p.alpha * (0.6 + 0.4 * Math.sin(p.phase));
+      const sprite = getGlowSprite(glow);
+      if (sprite) {
+        const drawR = p.r * (type === "fox_spirit" ? 3.4 : 2.8);
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+        ctx.drawImage(sprite, p.x - drawR, p.y - drawR, drawR * 2, drawR * 2);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = `rgba(${glow}, ${alpha})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (type === "petals") {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.phase);
+      ctx.fillStyle = `rgba(255, 198, 208, ${p.alpha})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, p.r, p.r * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (type === "rain") {
+      ctx.strokeStyle = `rgba(205, 224, 255, ${p.alpha * 0.55})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x - 3, p.y + p.r);
+      ctx.stroke();
+    }
+  }
+}
+
+function seedParticles() {
+  const ctx = syncCanvasResolution();
+  if (!ctx) return;
+  const type = motion.value.particle_type || "snow";
+  const count = Math.min(85, Math.max(8, Number(motion.value.particle_density || 32)));
+  particles = Array.from({ length: count }, () => spawnParticle(logicalW, logicalH, type));
+
   const zones = motion.value.effect_zones || [];
   localizedSparks = [];
   mistPuffs = [];
@@ -351,156 +547,89 @@ function startParticles() {
       }
     }
   });
+}
 
-  const render = () => {
-    if (!props.active) return;
-    tClock += 0.016 * Math.max(0.5, props.speedMultiplier);
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
+function syncLoopRegistration() {
+  if (
+    !shouldAnimate.value ||
+    !canvasRef.value ||
+    reducedMotion?.matches ||
+    (typeof document !== "undefined" && document.hidden)
+  ) {
+    unregisterSharedFrame(stepParticlesFrame);
+    return;
+  }
+  if (!particles.length) {
+    seedParticles();
+  } else {
+    syncCanvasResolution();
+  }
+  registerSharedFrame(stepParticlesFrame);
+}
 
-    // 1. Render scene-aware localized zones (flames, spirit wisps, fireworks)
-    const activeZones = motion.value.effect_zones || [];
-    for (const z of activeZones) {
-      const cx = (z.x / 100) * w;
-      const cy = (z.y / 100) * h;
-      const rad = (z.radius || 32) * (w / 720);
-      if (z.type === "flame") {
-        drawFlameZone(ctx, cx, cy, rad, z.color || "warm", tClock);
-      } else if (z.type === "spirit_wisp") {
-        drawSpiritWisp(ctx, cx, cy, rad, z.color || "crimson", tClock);
-      } else if (z.type === "fireworks") {
-        drawFireworks(ctx, cx, cy, rad, tClock);
-      }
-    }
-
-    // 2. Render rising localized embers from flames
-    for (const sp of localizedSparks) {
-      sp.life += 0.012;
-      if (sp.life > 1) {
-        sp.life = 0;
-        sp.ox = (Math.random() - 0.5) * (sp.rad * 0.4);
-      }
-      const sx = (sp.zx / 100) * w + sp.ox + Math.sin(tClock * 4 + sp.life * 6) * 5;
-      const sy = (sp.zy / 100) * h - sp.life * (sp.rad * 2.1);
-      const a = Math.sin(sp.life * Math.PI) * 0.85;
-      ctx.fillStyle = `rgba(255, 200, 95, ${a})`;
-      ctx.beginPath();
-      ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // 3. Render curling rising mist / stove smoke
-    for (const mf of mistPuffs) {
-      mf.life += 0.0055;
-      if (mf.life > 1) {
-        mf.life = 0;
-        mf.ox = (Math.random() - 0.5) * (mf.rad * 0.45);
-      }
-      const mx = (mf.zx / 100) * w + mf.ox + Math.sin(tClock * 1.8 + mf.life * 5) * 9;
-      const my = (mf.zy / 100) * h - mf.life * (mf.rad * 2.2);
-      const mr = (mf.rad * 0.45) * (0.6 + mf.life * 0.8);
-      const a = Math.sin(mf.life * Math.PI) * 0.24;
-      const g = ctx.createRadialGradient(mx, my, 2, mx, my, mr);
-      if (mf.color === "crimson") {
-        g.addColorStop(0, `rgba(255, 110, 128, ${a})`);
-        g.addColorStop(1, "rgba(255, 80, 100, 0)");
-      } else if (mf.color === "dark") {
-        g.addColorStop(0, `rgba(90, 85, 82, ${a * 1.25})`);
-        g.addColorStop(1, "rgba(50, 48, 46, 0)");
-      } else {
-        g.addColorStop(0, `rgba(240, 245, 255, ${a})`);
-        g.addColorStop(1, "rgba(240, 245, 255, 0)");
-      }
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(mx, my, mr, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // 4. Render ambient atmospheric particles (snow, dust, petals)
-    for (let i = 0; i < particles.length; i++) {
-      const p = particles[i];
-      p.phase += 0.025;
-      p.x += p.vx + (type === "snow" || type === "petals" ? Math.sin(p.phase) * 0.35 : 0);
-      p.y += p.vy;
-
-      if (p.y > h + 20) {
-        p.y = -15;
-        p.x = Math.random() * w;
-      } else if (p.y < -20) {
-        p.y = h + 15;
-        p.x = Math.random() * w;
-      }
-      if (p.x > w + 20) p.x = -15;
-      if (p.x < -20) p.x = w + 15;
-
-      ctx.save();
-      if (type === "snow") {
-        ctx.fillStyle = `rgba(248, 251, 255, ${p.alpha * 0.78})`;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (type === "embers" || type === "fireflies_warm" || type === "dust_gold") {
-        const glow = type === "dust_gold" ? "244, 217, 163" : "255, 178, 86";
-        ctx.fillStyle = `rgba(${glow}, ${p.alpha * (0.6 + 0.4 * Math.sin(p.phase))})`;
-        ctx.shadowBlur = 8;
-        ctx.shadowColor = `rgba(${glow}, 0.85)`;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.r * 0.85, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (type === "fox_spirit") {
-        const col = motion.value.light_effect === "blue_fox_fire" ? "102, 204, 255" : "255, 118, 136";
-        ctx.fillStyle = `rgba(${col}, ${p.alpha})`;
-        ctx.shadowBlur = 12;
-        ctx.shadowColor = `rgba(${col}, 0.85)`;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (type === "petals") {
-        ctx.translate(p.x, p.y);
-        ctx.rotate(p.phase);
-        ctx.fillStyle = `rgba(255, 198, 208, ${p.alpha})`;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, p.r, p.r * 0.55, 0, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (type === "rain") {
-        ctx.strokeStyle = `rgba(205, 224, 255, ${p.alpha * 0.55})`;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        ctx.lineTo(p.x - 3, p.y + p.r);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-    rafId = requestAnimationFrame(render);
-  };
-  rafId = requestAnimationFrame(render);
+function restartParticles() {
+  unregisterSharedFrame(stepParticlesFrame);
+  particles = [];
+  syncLoopRegistration();
 }
 
 function stopParticles() {
-  if (rafId !== null) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
+  unregisterSharedFrame(stepParticlesFrame);
+}
+
+function bindObservers() {
+  resizeObserver?.disconnect();
+  intersectionObserver?.disconnect();
+  if (!stageRef.value) return;
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(() => {
+      syncCanvasResolution();
+    });
+    resizeObserver.observe(stageRef.value);
+  }
+  if (props.mode === "webtoon" && typeof IntersectionObserver !== "undefined") {
+    intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) {
+          inViewport.value = entry.isIntersecting;
+        }
+      },
+      { rootMargin: "80px 0px", threshold: 0.02 }
+    );
+    intersectionObserver.observe(stageRef.value);
+  } else {
+    inViewport.value = true;
   }
 }
 
 watch(
-  () => [props.active, props.page.page_number, motion.value.particle_type, motion.value.particle_density, motion.value.effect_zones],
-  startParticles,
+  () => [props.page.page_number, props.page.has_image, motion.value.particle_type, motion.value.particle_density, motion.value.effect_zones],
+  restartParticles,
   { deep: true, flush: "post" }
 );
 
+watch([shouldAnimate, () => props.mode], ([, mode], [, prevMode]) => {
+  if (mode !== prevMode) bindObservers();
+  syncLoopRegistration();
+}, { flush: "post" });
+
 onMounted(() => {
-  reducedMotion.addEventListener("change", startParticles);
-  document.addEventListener("visibilitychange", startParticles);
-  startParticles();
+  bindObservers();
+  reducedMotion?.addEventListener?.("change", syncLoopRegistration);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", syncLoopRegistration);
+  }
+  restartParticles();
 });
 
 onBeforeUnmount(() => {
-  reducedMotion.removeEventListener("change", startParticles);
-  document.removeEventListener("visibilitychange", startParticles);
+  resizeObserver?.disconnect();
+  intersectionObserver?.disconnect();
+  reducedMotion?.removeEventListener?.("change", syncLoopRegistration);
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", syncLoopRegistration);
+  }
   stopParticles();
 });
 </script>
@@ -701,33 +830,6 @@ onBeforeUnmount(() => {
   font-weight: 800;
   color: #8c2b1c;
   margin-right: 5px;
-}
-
-.top-scene-tag {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(16, 13, 10, 0.72);
-  backdrop-filter: blur(6px);
-  border: 1px solid rgba(216, 177, 110, 0.3);
-  pointer-events: none;
-}
-
-.scene-num {
-  font-size: 12px;
-  color: #f4d9a3;
-  font-weight: 700;
-}
-
-.effect-pill {
-  font-size: 10.5px;
-  color: #d9c29c;
 }
 
 .pending-art-card {

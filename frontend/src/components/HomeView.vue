@@ -106,9 +106,10 @@
 </template>
 
 <script>
-// Reading unmounts HomeView. Keep a one-time return point for this catalogue
-// instance only; a reload, logout or account change cannot reuse another list's search.
-const readerReturns = new WeakMap();
+// Reading unmounts HomeView. Keep a one-time return point scoped to the active
+// user key so background catalog refreshes never discard search/page/scroll state,
+// while account switches or logouts never leak another user's view state.
+const readerReturns = new Map();
 const PAGE_SIZE = 24;
 </script>
 
@@ -118,11 +119,16 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { assetUrl } from '../utils/urlBase';
 import { catalogCover, comicReading, filterVolumes, isReadable, searchSeries, seriesVolumes, volumeTarget } from '../utils/catalog.js';
 
-const props = defineProps({ isAdmin: Boolean, seriesList: { type: Array, default: () => [] } });
+const props = defineProps({
+  isAdmin: Boolean,
+  userKey: { type: String, default: '' },
+  seriesList: { type: Array, default: () => [] }
+});
 const emit = defineEmits(['open-reader', 'toggle-bookshelf', 'go-creation']);
 const tabs = [{ id: 'all', label: '全部卷目' }, { id: 'ready', label: '可阅读' }, { id: 'unpublished', label: '尚无画页' }];
-const previous = readerReturns.get(props.seriesList);
-readerReturns.delete(props.seriesList);
+const returnKey = () => String(props.userKey || '');
+const previous = readerReturns.get(returnKey());
+readerReturns.delete(returnKey());
 const home = ref(null), resultsHeading = ref(null), detail = ref(null), cardButtons = ref([]);
 const workQuery = ref(previous?.workQuery ?? '');
 const page = ref(previous?.page ?? 1);
@@ -183,14 +189,15 @@ function closeDetail() {
   if (!id) return false;
   if (detail.value?.open) detail.value.close();
   selectedId.value = '';
-  readerReturns.delete(props.seriesList);
+  readerReturns.delete(returnKey());
   focusCard(id);
   return true;
 }
 defineExpose({ handleBack: closeDetail });
 function readTarget(target) {
   if (!target) return;
-  readerReturns.set(props.seriesList, { workQuery: workQuery.value, page: page.value, id: selectedId.value, scrollTop: home.value.scrollTop,
+  readerReturns.clear();
+  readerReturns.set(returnKey(), { workQuery: workQuery.value, page: page.value, id: selectedId.value, scrollTop: home.value?.scrollTop ?? 0,
     volumeFilter: volumeFilter.value, volumeQuery: volumeQuery.value });
   emit('open-reader', target);
 }

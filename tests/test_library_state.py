@@ -253,7 +253,8 @@ class LibraryStateTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertIn("数据库", data["detail"])
         self.assertEqual((path / "marker").read_bytes(), b"original")
-        self.assertEqual(list((self.db.COMICS_DIR / ".trash").iterdir()), [])
+        self.assertFalse((self.db.COMICS_DIR / ".trash").exists())
+        self.assertEqual(list((self.cfg.WORKSPACE_ROOT / ".trash" / "comics").iterdir()), [])
         self.assertEqual(self.sql("SELECT COUNT(*) FROM pages"), [(3,)])
         self.assertEqual(self.sql("SELECT * FROM deleted_tombstones"), [])
 

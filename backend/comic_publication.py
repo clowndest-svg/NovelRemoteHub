@@ -60,9 +60,67 @@ def file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=16384)
 def _published_digest(path: Path, size: int, mtime_ns: int, device: int, inode: int) -> str:
     return file_digest(path)
+
+
+def pick_cover(series_dir: Path, outline: dict | None = None, *, min_size: int = 0) -> Path | None:
+    """Choose the authoritative cover image inside series_dir (newest mtime; .webp breaks ties)."""
+    if not series_dir.is_dir():
+        return None
+    if isinstance(outline, dict):
+        raw_cover = str(outline.get("cover_image") or "").strip().split("?", 1)[0]
+        if raw_cover and not raw_cover.startswith("/design-refs/"):
+            name = raw_cover.rsplit("/", 1)[-1]
+            if (
+                name
+                and name.lower() not in ("cover.png", "cover.webp")
+                and re.fullmatch(r"[\w.-]+\.(?:png|webp|jpg|jpeg)", name, re.I)
+            ):
+                try:
+                    cand = plain_path(series_dir / name)
+                    if cand.is_file() and cand.stat().st_size >= min_size:
+                        return cand
+                except (OSError, ValueError):
+                    pass
+
+    best: tuple[tuple[int, int], Path] | None = None
+    for name in ("cover.webp", "cover.png"):
+        try:
+            cand = plain_path(series_dir / name)
+            if not cand.is_file():
+                continue
+            st = cand.stat()
+            if st.st_size < min_size:
+                continue
+            rank = (st.st_mtime_ns, 1 if name == "cover.webp" else 0)
+            if best is None or rank > best[0]:
+                best = (rank, cand)
+        except (OSError, ValueError):
+            continue
+    return best[1] if best is not None else None
+
+
+def validate_uploaded_image(path: Path, max_bytes: int = 16 * 1024 * 1024) -> None:
+    """Validate an uploaded cover or comic page image by decoding it safely."""
+    size = path.stat().st_size
+    if not 0 < size <= max_bytes:
+        raise ValueError(f"{path.name} 超过图片上传大小限制")
+    suffix = path.suffix.lower().lstrip(".")
+    fmt = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP"}.get(suffix)
+    if not fmt:
+        raise ValueError(f"{path.name} 不是支持的图片格式")
+    try:
+        with Image.open(path) as art:
+            w, h = art.size
+            if art.format != fmt or w <= 0 or h <= 0 or w * h > 32_000_000 or getattr(art, "n_frames", 1) != 1:
+                raise ValueError(f"{path.name} 图片格式或尺寸无效")
+            art.verify()
+        with Image.open(path) as art:
+            art.load()
+    except (SyntaxError, Image.DecompressionBombError, OSError) as exc:
+        raise ValueError(f"{path.name} 图片无法解码") from exc
 
 
 def published_files(volume_dir: Path, expected_pages: int) -> dict[int, Path]:
@@ -149,17 +207,71 @@ def verify_edition(directory: Path, expected_pages: int) -> None:
         raise ValueError("动态卷的封存素材与分镜不一致")
 
 
+@lru_cache(maxsize=2048)
+def _cached_edition_assets(
+    volume_str: str, edition: str, ptr_mtime_ns: int, ptr_size: int, man_mtime_ns: int, man_size: int
+) -> dict[str, str] | None:
+    volume = Path(volume_str)
+    if edition not in edition_names(load_json(volume / ACTIVE_EDITION)):
+        return None
+    manifest = load_json(volume / edition / MANIFEST)
+    if manifest.get("version") != 2:
+        return None
+    combined = manifest["files"] | manifest["assets"]
+    return {
+        k: v
+        for k, v in combined.items()
+        if isinstance(k, str) and isinstance(v, str) and (IMAGE_FILE.fullmatch(k) or ASSET_FILE.fullmatch(k))
+    }
+
+
+@lru_cache(maxsize=2048)
+def _cached_legacy_manifest_files(volume_str: str, man_mtime_ns: int, man_size: int) -> dict[str, str] | None:
+    manifest = load_json(Path(volume_str) / MANIFEST)
+    if manifest.get("version") != 1 or not isinstance(manifest.get("files"), dict):
+        return None
+    return {
+        k: v
+        for k, v in manifest["files"].items()
+        if isinstance(k, str) and isinstance(v, str) and IMAGE_FILE.fullmatch(k)
+    }
+
+
 def edition_asset_is_public(volume: Path, edition: str, name: str) -> bool:
     try:
-        if edition not in edition_names(load_json(volume / ACTIVE_EDITION)):
+        if not EDITION_DIR.fullmatch(edition) or not (IMAGE_FILE.fullmatch(name) or ASSET_FILE.fullmatch(name)):
             return False
-        manifest = load_json(volume / edition / MANIFEST)
-        if manifest.get("version") != 2 or not (IMAGE_FILE.fullmatch(name) or ASSET_FILE.fullmatch(name)):
+        ptr_stat = plain_path(volume / ACTIVE_EDITION).stat()
+        man_stat = plain_path(volume / edition / MANIFEST).stat()
+        assets = _cached_edition_assets(
+            str(volume), edition, ptr_stat.st_mtime_ns, ptr_stat.st_size, man_stat.st_mtime_ns, man_stat.st_size
+        )
+        if not assets or name not in assets:
             return False
-        digest = (manifest["files"] | manifest["assets"]).get(name)
         path = plain_path(volume / edition / name)
         stat = path.stat()
-        return _published_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino) == digest
+        return _published_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino) == assets[name]
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def legacy_policy_allows_file(volume: Path, name: str) -> bool:
+    """For volumes with publication-policy.json, only serve images sealed in publication.json."""
+    try:
+        if not (volume / POLICY).is_file():
+            return True
+        if not IMAGE_FILE.fullmatch(name):
+            return False
+        manifest_path = volume / MANIFEST
+        if not manifest_path.is_file():
+            return False
+        man_stat = plain_path(manifest_path).stat()
+        files = _cached_legacy_manifest_files(str(volume), man_stat.st_mtime_ns, man_stat.st_size)
+        if not files or name not in files:
+            return False
+        path = plain_path(volume / name)
+        stat = path.stat()
+        return _published_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino) == files[name]
     except (KeyError, OSError, TypeError, ValueError):
         return False
 
