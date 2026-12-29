@@ -230,7 +230,9 @@
             <section class="gs-section">
               <div class="gs-sec-head">
                 <h3 class="gs-sec-title">软件版本与在线更新</h3>
-                <span class="gs-ver-pill tabular-nums">v{{ updateState?.current_version || "3.1.0" }}</span>
+                <span class="gs-ver-pill tabular-nums">
+                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.1.0"}` }}
+                </span>
               </div>
               <div class="gs-aw-status">
                 <div class="gs-aw-meta">
@@ -238,12 +240,24 @@
                     {{ updateState?.message || "支持自动解析服务器最新安装包，发现新版本即提示下载与校验更新。" }}
                   </p>
                   <p v-if="latestInstaller" class="gs-report-sub tabular-nums">
-                    云端安装包：{{ latestInstaller.filename }} · v{{ latestInstaller.version }} · {{ (Number(latestInstaller.size || 0) / (1024 * 1024)).toFixed(1) }} MB
+                    PC 桌面版：{{ latestInstaller.filename }} · v{{ latestInstaller.version }} · {{ (Number(latestInstaller.size || 0) / (1024 * 1024)).toFixed(1) }} MB
+                  </p>
+                  <p v-if="latestAndroidPkg" class="gs-report-sub tabular-nums">
+                    Android 手机版：{{ latestAndroidPkg.filename }} · v{{ latestAndroidPkg.version }} · {{ formatPkgSize(latestAndroidPkg.size) }}
                   </p>
                 </div>
                 <div class="gs-aw-actions">
                   <button
-                    v-if="!updateState?.is_cloud"
+                    v-if="hasNativeAndroidUpdater"
+                    type="button"
+                    class="ms-btn"
+                    @click="triggerNativeAndroidUpdate"
+                  >
+                    <RefreshCw :size="14" aria-hidden="true" />
+                    <span>检查手机 App 更新</span>
+                  </button>
+                  <button
+                    v-if="!updateState?.is_cloud && !hasNativeAndroidUpdater"
                     type="button"
                     class="ms-btn"
                     :disabled="checkingUpdate || updateState?.status === 'checking'"
@@ -262,18 +276,28 @@
                     <span>{{ updateState?.status === "ready" ? "立即重启更新" : "下载新版" }}</span>
                   </button>
                   <a
-                    v-if="installerHref"
+                    v-if="installerHref && !hasNativeAndroidUpdater"
                     class="ms-btn"
                     :href="installerHref"
                     target="_blank"
                     rel="noopener"
                   >
                     <Download :size="14" aria-hidden="true" />
-                    <span>下载桌面安装包</span>
+                    <span>下载 PC 桌面版</span>
+                  </a>
+                  <a
+                    v-if="androidInstallerHref"
+                    class="ms-btn"
+                    :href="androidInstallerHref"
+                    target="_blank"
+                    rel="noopener"
+                  >
+                    <Download :size="14" aria-hidden="true" />
+                    <span>下载手机 APK</span>
                   </a>
                 </div>
               </div>
-              <div v-if="!updateState?.is_cloud" class="gs-toggles">
+              <div v-if="!updateState?.is_cloud && !hasNativeAndroidUpdater" class="gs-toggles">
                 <label class="gs-check">
                   <input
                     type="checkbox"
@@ -365,7 +389,40 @@ const props = defineProps({
 const emit = defineEmits(["close", "saved", "restored", "toast", "check-update", "open-update", "toggle-auto-update"]);
 
 const latestInstaller = computed(() => props.updateState?.update || props.updateState?.server_package || null);
+const latestAndroidPkg = computed(() => props.updateState?.android_package || null);
 const installerHref = computed(() => updateDownloadUrl(latestInstaller.value));
+const androidInstallerHref = computed(() => updateDownloadUrl(latestAndroidPkg.value));
+
+const hasNativeAndroidUpdater = computed(() => {
+  if (typeof window === "undefined") return false;
+  return typeof window.MoShuNative?.checkUpdate === "function";
+});
+
+const nativeAppVersion = computed(() => {
+  if (typeof window === "undefined") return "";
+  try {
+    return typeof window.MoShuNative?.getVersionName === "function"
+      ? String(window.MoShuNative.getVersionName() || "")
+      : "";
+  } catch {
+    return "";
+  }
+});
+
+function formatPkgSize(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function triggerNativeAndroidUpdate() {
+  try {
+    window.MoShuNative?.checkUpdate?.();
+  } catch {
+    emit("toast", "调用手机端检查更新失败");
+  }
+}
 
 const dialogRef = ref(null);
 const activeTab = ref("settings");
@@ -1152,16 +1209,40 @@ watch(
     align-items: stretch;
   }
 }
-@media (max-width: 560px) {
+@media (max-width: 600px) {
+  .ms-dialog-head {
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    gap: 10px;
+  }
   .gs-head-left {
+    display: contents;
+  }
+  .gs-head-left h2 {
+    order: 1;
     flex: 1 1 auto;
+    min-width: 0;
+  }
+  .ms-dialog-head .tm-dialog-close {
+    order: 2;
   }
   .gs-tabs {
+    order: 3;
     width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .gs-tab {
-    min-height: 44px;
-    padding: 8px 12px;
+    justify-content: center;
+    min-height: 40px;
+    padding: 6px 8px;
+    font-size: 13px;
+  }
+  .ms-dialog-body {
+    padding: 14px;
+  }
+  .ms-dialog-foot {
+    padding: 10px 14px;
   }
 }
 </style>

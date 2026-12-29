@@ -55,7 +55,8 @@
         @click="activePanel = tab.id"
       >
         <component :is="tab.icon" :size="15" aria-hidden="true" />
-        <span>{{ tab.label }}</span>
+        <span class="ws-tab-full">{{ tab.label }}</span>
+        <span class="ws-tab-short">{{ tab.shortLabel }}</span>
       </button>
     </nav>
 
@@ -203,11 +204,11 @@ const emit = defineEmits([
 ]);
 
 const panels = [
-  { id: "chapters", label: "分卷目录", icon: ListOrdered },
-  { id: "editor", label: "双栏写作", icon: PenSquare },
-  { id: "ai", label: "AI 创作", icon: Sparkles },
-  { id: "settings", label: "设定大典", icon: ScrollText },
-  { id: "publish", label: "智审发布", icon: CheckCircle2 }
+  { id: "chapters", label: "分卷目录", shortLabel: "目录", icon: ListOrdered },
+  { id: "editor", label: "双栏写作", shortLabel: "写作", icon: PenSquare },
+  { id: "ai", label: "AI 创作", shortLabel: "创作", icon: Sparkles },
+  { id: "settings", label: "设定大典", shortLabel: "设定", icon: ScrollText },
+  { id: "publish", label: "智审发布", shortLabel: "发布", icon: CheckCircle2 }
 ];
 
 const activePanel = ref("chapters");
@@ -764,6 +765,9 @@ defineExpose({ handleBack, flushReadingProgress, isReading, loadChapters });
   font-weight: 600;
   box-shadow: 0 1px 4px rgba(31, 27, 22, 0.05);
 }
+.ws-tab-short {
+  display: none;
+}
 
 .ws-stage {
   flex: 1;
@@ -774,23 +778,56 @@ defineExpose({ handleBack, flushReadingProgress, isReading, loadChapters });
 
 @media (max-width: 768px) {
   .workspace-view {
-    padding: 10px 10px 12px;
-    gap: 10px;
+    padding: 8px 10px 10px;
+    gap: 8px;
   }
   .ws-top {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    gap: 8px 10px;
     padding: 10px 12px;
   }
   .ws-top-left {
-    flex: none;
-    width: 100%;
-    gap: 10px;
+    display: contents;
+  }
+  .ws-back-btn {
+    grid-row: 1;
+    grid-column: 1;
+    min-height: 38px;
+    padding: 6px 10px;
+    font-size: 13px;
   }
   .ws-top-actions {
+    grid-row: 1;
+    grid-column: 2;
     width: 100%;
     justify-content: flex-end;
+    gap: 6px;
+  }
+  .ws-top-actions .ms-btn {
+    min-height: 38px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+  }
+  .ws-mini-cover {
+    grid-row: 2;
+    grid-column: 1;
+    width: 34px;
+    justify-self: start;
+  }
+  .ws-book-copy {
+    grid-row: 2;
+    grid-column: 2;
+    width: 100%;
+    margin-left: -46px;
+    padding-left: 46px;
+  }
+  .ws-book-title-row h2 {
+    font-size: 16px;
+  }
+  .ws-author {
+    flex: 0 1 auto;
   }
   .hide-sm {
     display: none;
@@ -798,6 +835,53 @@ defineExpose({ handleBack, flushReadingProgress, isReading, loadChapters });
   .ws-subtab {
     min-height: 44px;
     padding: 6px 12px;
+  }
+}
+
+@media (max-width: 560px) {
+  .ws-top {
+    grid-template-columns: 36px 1fr;
+  }
+  .ws-back-btn {
+    grid-column: 1 / span 2;
+    justify-self: start;
+  }
+  .ws-top-actions {
+    grid-row: 1;
+    grid-column: 2;
+    justify-self: end;
+    width: auto;
+  }
+  .ws-mini-cover {
+    grid-row: 2;
+    grid-column: 1;
+  }
+  .ws-book-copy {
+    grid-row: 2;
+    grid-column: 2;
+    margin-left: 0;
+    padding-left: 0;
+  }
+  .ws-subtabs {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    overflow: visible;
+    padding: 3px;
+  }
+  .ws-subtab {
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    min-height: 46px;
+    padding: 5px 2px;
+    font-size: 11px;
+  }
+  .ws-tab-full {
+    display: none;
+  }
+  .ws-tab-short {
+    display: inline;
   }
 }
 </style>

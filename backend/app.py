@@ -1024,9 +1024,10 @@ def api_health() -> dict[str, Any]:
 
 @app.get("/api/version")
 def api_version(request: Request) -> dict[str, Any]:
-    """保留 Android APK 2.5.1 /api/version 及 /novel/api/version 兼容版本接口，并附带桌面端最新安装包摘要。"""
+    """保留 Android APK 2.5.1 /api/version 及 /novel/api/version 兼容版本接口，并附带桌面端与安卓端最新安装包摘要。"""
     mount_prefix = str(getattr(request.state, "mount_prefix", "") or "")
     scanned = app_updater.scan_releases_dir(RELEASES_DIR, mount_prefix=mount_prefix)
+    android_pkg = scanned.get("android")
     return {
         "ok": True,
         "version": APP_VERSION,
@@ -1036,6 +1037,7 @@ def api_version(request: Request) -> dict[str, Any]:
         "versionCode": 28,
         "versionName": APK_COMPAT_VERSION,
         "desktop_latest": scanned.get("windows"),
+        "android_latest": android_pkg,
     }
 
 

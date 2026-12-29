@@ -782,6 +782,7 @@ defineExpose({
 }
 
 .vol-section {
+  flex-shrink: 0;
   border: 1px solid var(--ink-border);
   border-radius: var(--radius-md);
   background: var(--bg-card);
@@ -1026,6 +1027,19 @@ defineExpose({
   }
 }
 @media (max-width: 520px) {
+  .vol-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 10px 12px;
+  }
+  .vol-head-left {
+    width: 100%;
+  }
+  .vol-head-meta {
+    padding-left: 22px;
+    font-size: 11.5px;
+  }
   .cat-op-reorder {
     display: none;
   }

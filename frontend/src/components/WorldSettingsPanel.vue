@@ -968,7 +968,7 @@ defineExpose({ loadList, openDoc });
   }
   .ws-sidebar {
     width: 100%;
-    max-height: 180px;
+    max-height: 250px;
   }
   .ws-textarea {
     font-size: 16px;

@@ -1411,10 +1411,16 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   .ai-select-grid {
     grid-template-columns: 1fr;
   }
+  .ai-wf-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
   .ai-wf-btn,
   .ai-chip,
   .ai-mtab {
     min-height: 40px;
+    justify-content: center;
   }
 }
 </style>

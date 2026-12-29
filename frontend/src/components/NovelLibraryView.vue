@@ -769,20 +769,19 @@ function openBookDirectRead(book) {
   color: var(--accent);
 }
 .card-stats {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+  display: block;
   font-size: 12px;
   color: var(--text-muted);
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-stats span + span {
+  margin-left: 4px;
 }
 .author-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: inline;
 }
 .card-latest {
   font-size: 12px;
@@ -951,8 +950,10 @@ function openBookDirectRead(book) {
     gap: 10px;
   }
   .resume-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     width: 100%;
-    justify-content: flex-end;
+    gap: 8px;
   }
   .lib-controls {
     flex-direction: column;
@@ -969,9 +970,12 @@ function openBookDirectRead(book) {
     flex: none;
     width: 100%;
     min-width: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
   }
   .sort-wrap {
-    width: 132px;
+    width: 100%;
   }
   .sort-wrap :deep(.tm-choice-trigger) {
     min-height: 44px;

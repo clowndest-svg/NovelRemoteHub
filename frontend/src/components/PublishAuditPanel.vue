@@ -1672,6 +1672,12 @@ defineExpose({
     min-height: 36px;
     padding: 4px 10px;
   }
+  .pub-title-box {
+    border: 0;
+    border-top: 1px solid var(--ink-border);
+    border-radius: 8px;
+    padding: 10px 8px;
+  }
   .pub-mark-box {
     height: auto;
     max-height: none;

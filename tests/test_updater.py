@@ -80,13 +80,27 @@ def _build_fake_pe_version_exe(dest: Path, major: int, minor: int, patch: int) -
     return dest
 
 
-def _build_fake_apk(dest: Path, version_name: str, version_code: int) -> Path:
-    """构造含明文 AndroidManifest.xml 的测试 APK 压缩包（体积大于最小安全阈值）。"""
+def _build_fake_apk(dest: Path, version_name: str, version_code: int, notes: str = "") -> Path:
+    """构造含明文 AndroidManifest.xml 与可选 assets/build-info.json 的测试 APK 压缩包。"""
     with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr(
             "AndroidManifest.xml",
-            f'<manifest package="com.moshu.reader" android:versionCode="{version_code}" android:versionName="{version_name}" />',
+            f'<manifest package="com.moshushuge.reader" android:versionCode="{version_code}" android:versionName="{version_name}" />',
         )
+        if notes:
+            zf.writestr(
+                "assets/build-info.json",
+                json.dumps(
+                    {
+                        "app_name": "墨枢书阁",
+                        "version": version_name,
+                        "version_code": version_code,
+                        "notes": notes,
+                        "commit": "abcdef123",
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+            )
         zf.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 2048)
     return dest
 
@@ -127,7 +141,7 @@ class InstallerAutoParseAndOtaTests(unittest.TestCase):
             _build_fake_pe_version_exe(rel_dir / "new_app.exe", 3, 4, 2)
             (rel_dir / "new_app.notes.txt").write_text("PE 版本说明：修复并发冲突", encoding="utf-8")
             (rel_dir / "uploading.exe.part").write_bytes(b"MZ" + b"\x00" * 4096)
-            _build_fake_apk(rel_dir / "moshu-android.apk", "2.6.0", 30)
+            _build_fake_apk(rel_dir / "moshu-android.apk", "2.6.0", 30, notes="安卓端内嵌更新日志校验")
 
             scanned = updater.scan_releases_dir(rel_dir)
             self.assertEqual(scanned["windows"]["filename"], "new_app.exe")
@@ -137,6 +151,8 @@ class InstallerAutoParseAndOtaTests(unittest.TestCase):
             self.assertEqual(scanned["windows"]["notes"], "PE 版本说明：修复并发冲突")
             self.assertEqual(scanned["android"]["version"], "2.6.0")
             self.assertEqual(scanned["android"]["version_code"], 30)
+            self.assertEqual(scanned["android"]["notes"], "安卓端内嵌更新日志校验")
+            self.assertIn("build_info", scanned["android"]["parse_source"])
 
             # 临时 .part 文件绝不进入候选列表
             names = [p["filename"] for p in scanned["packages"]]

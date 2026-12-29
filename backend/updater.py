@@ -294,26 +294,35 @@ def _parse_axml_manifest(raw: bytes) -> Optional[dict[str, Any]]:
 
 
 def extract_apk_manifest_info(apk_path: Path) -> Optional[dict[str, Any]]:
-    """从 APK 归档读取 AndroidManifest.xml（支持二进制 AXML 或明文 XML）。"""
+    """从 APK 归档读取 AndroidManifest.xml（二进制 AXML / 明文 XML）及可选内嵌 assets/build-info.json。"""
     try:
         with zipfile.ZipFile(apk_path, "r") as zf:
-            if "AndroidManifest.xml" not in zf.namelist():
-                return None
-            raw = zf.read("AndroidManifest.xml")
-            parsed = _parse_axml_manifest(raw)
-            if parsed:
-                return parsed
-            text = raw.decode("utf-8", errors="ignore")
-            vc_m = re.search(r'versionCode="(\d+)"', text)
-            vn_m = re.search(r'versionName="([^"]+)"', text)
-            if vc_m or vn_m:
-                return {
-                    "version_code": int(vc_m.group(1)) if vc_m else 0,
-                    "version": vn_m.group(1).strip() if vn_m else "",
-                }
+            names = set(zf.namelist())
+            info: dict[str, Any] = {}
+            if "assets/build-info.json" in names:
+                try:
+                    raw_bi = zf.read("assets/build-info.json")
+                    if len(raw_bi) <= _MAX_MANIFEST_BYTES:
+                        bi = json.loads(raw_bi.decode("utf-8-sig"))
+                        if isinstance(bi, dict):
+                            info["build_info"] = bi
+                except Exception:
+                    pass
+            if "AndroidManifest.xml" in names:
+                raw = zf.read("AndroidManifest.xml")
+                parsed = _parse_axml_manifest(raw)
+                if parsed:
+                    info.update(parsed)
+                else:
+                    text = raw.decode("utf-8", errors="ignore")
+                    vc_m = re.search(r'versionCode="(\d+)"', text)
+                    vn_m = re.search(r'versionName="([^"]+)"', text)
+                    if vc_m or vn_m:
+                        info["version_code"] = int(vc_m.group(1)) if vc_m else 0
+                        info["version"] = vn_m.group(1).strip() if vn_m else ""
+            return info if info else None
     except Exception:
         return None
-    return None
 
 
 def _read_companion_notes(file_path: Path) -> str:
@@ -380,9 +389,23 @@ def inspect_installer_file(file_path: Path, platform: str) -> dict[str, Any]:
     elif platform == "android":
         apk_info = extract_apk_manifest_info(resolved)
         if apk_info:
-            sources.append("apk_manifest")
-            version = str(apk_info.get("version") or "").strip()
-            version_code = int(apk_info.get("version_code") or 0)
+            if apk_info.get("version") or apk_info.get("version_code"):
+                sources.append("apk_manifest")
+                version = str(apk_info.get("version") or "").strip()
+                version_code = int(apk_info.get("version_code") or 0)
+            bi = apk_info.get("build_info")
+            if isinstance(bi, dict):
+                sources.append("build_info")
+                if not version:
+                    version = str(bi.get("version") or "").strip()
+                if version_code <= 0:
+                    try:
+                        version_code = int(bi.get("version_code") or 0)
+                    except (TypeError, ValueError):
+                        version_code = 0
+                notes = str(bi.get("notes") or "").strip()
+                commit = str(bi.get("commit") or "").strip()
+                built_at = str(bi.get("built_at") or "").strip()
         fn_ver = extract_filename_version(resolved.name)
         if fn_ver:
             sources.append("filename")

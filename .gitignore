@@ -28,6 +28,14 @@
 !/ops/*.sh
 !/ops/*.py
 !/ops/*.ps1
+!/android/
+/android/*
+!/android/build_apk.py
+!/android/AndroidManifest.xml
+!/android/res/
+!/android/res/**
+!/android/src/
+!/android/src/**
 !/docs/
 /docs/*
 !/docs/*.md
@@ -36,6 +44,9 @@ __pycache__/
 *.py[cod]
 *.pem
 *.key
+*.jks
+*.keystore
+*.apk
 .env*
 *.db
 *.sqlite*
