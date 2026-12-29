@@ -287,10 +287,16 @@ def save_user_settings(
     """校验并原子持久化全局写作与 AI 引擎设置。"""
     if not isinstance(settings, dict):
         raise ValueError("设置必须为对象")
+    # 先写入兼容别名键，再写入规范键，确保前端同时回传新旧字段时规范键始终优先生效
     normalized: dict[str, Any] = {}
     for key, value in settings.items():
-        canonical_key = _SETTING_ALIASES.get(key, key)
-        normalized[canonical_key] = value
+        if key in _SETTING_ALIASES:
+            canonical_key = _SETTING_ALIASES[key]
+            if canonical_key not in settings:
+                normalized[canonical_key] = value
+    for key, value in settings.items():
+        if key not in _SETTING_ALIASES:
+            normalized[key] = value
 
     for key in (
         "auto_read_previous",
@@ -311,11 +317,10 @@ def save_user_settings(
         raise ValueError("默认作品体量类型无效")
     if "auto_write_chapters" in normalized:
         validate_chapter_count(normalized["auto_write_chapters"])
-    if "auto_write_time" in normalized and (
-        not isinstance(normalized["auto_write_time"], str)
-        or not re.fullmatch(r"\d{2}:\d{2}", normalized["auto_write_time"])
-    ):
-        raise ValueError("定时时间格式无效，须为 HH:MM")
+    if "auto_write_time" in normalized:
+        raw_time = normalized["auto_write_time"]
+        if not isinstance(raw_time, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", raw_time):
+            raise ValueError("定时时间格式无效，须为 00:00–23:59 的 HH:MM")
     if "auto_write_engine_order" in normalized:
         order = normalized["auto_write_engine_order"]
         if not isinstance(order, list) or not order or any(e not in ("antigravity", "codex", "deepseek") for e in order):

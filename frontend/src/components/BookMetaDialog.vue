@@ -173,6 +173,7 @@ const props = defineProps({
   mode: { type: String, default: "create" }, // 'create' | 'edit'
   book: { type: Object, default: null },
   engines: { type: Array, default: () => [] },
+  isCloud: { type: Boolean, default: false },
   initialType: { type: String, default: "million_long" }
 });
 
@@ -234,7 +235,12 @@ const engineOptions = computed(() => {
     ? props.engines.map((e) => ({
         value: e.id,
         label: e.name || e.id,
-        detail: e.available === false ? "离线" : "可用"
+        detail:
+          e.available === false
+            ? e.desktop_only || (props.isCloud && e.id !== "deepseek")
+              ? "仅限 Windows 桌面端"
+              : "离线"
+            : "可用"
       }))
     : [
         { value: "deepseek", label: "DeepSeek" },
@@ -276,7 +282,9 @@ function resetForm() {
     form.tagsText = "";
     form.description = "";
     form.init_ai_settings = false;
-    form.engine = engineOptions.value[0]?.value || "deepseek";
+    const avail = props.engines.find((e) => e.available !== false);
+    const cloudDs = props.isCloud ? props.engines.find((e) => e.id === "deepseek") : null;
+    form.engine = avail?.id || cloudDs?.id || engineOptions.value[0]?.value || "deepseek";
   }
 }
 

@@ -412,8 +412,13 @@ textarea {
 }
 .global-toast {
   position: fixed;
+  inset: auto;
+  top: auto;
+  right: auto;
   left: 50%;
   bottom: max(20px, env(safe-area-inset-bottom));
+  margin: 0;
+  overflow: visible;
   transform: translateX(-50%);
   z-index: var(--z-toast);
   width: max-content;

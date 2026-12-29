@@ -46,7 +46,6 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        configureWindowChrome();
 
         final FrameLayout rootContainer = new FrameLayout(this);
         rootContainer.setBackgroundColor(Color.parseColor("#FBF9F5"));
@@ -61,8 +60,10 @@ public final class MainActivity extends Activity {
                         FrameLayout.LayoutParams.MATCH_PARENT
                 )
         );
-        applySafeAreaInsets(rootContainer);
         setContentView(rootContainer);
+        // 须在 setContentView 挂载窗口后再配置系统栏外观与安全区监听，确保 WindowInsetsController 与 requestApplyInsets 生效
+        configureWindowChrome();
+        applySafeAreaInsets(rootContainer);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -223,18 +224,33 @@ public final class MainActivity extends Activity {
     private void configureWindowChrome() {
         Window win = getWindow();
         win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        win.setStatusBarColor(Color.parseColor("#FBF9F5"));
-        win.setNavigationBarColor(Color.parseColor("#F6F4EF"));
         if (Build.VERSION.SDK_INT >= 30) {
+            // 统一 Android 11–15 全面屏绘制行为：由 rootContainer 唯一承载安全区与软键盘内边距，消除机型差异与双倍留白
+            win.setDecorFitsSystemWindows(false);
+            win.setStatusBarColor(Color.TRANSPARENT);
+            win.setNavigationBarColor(Color.TRANSPARENT);
+            win.setNavigationBarContrastEnforced(false);
+            WindowManager.LayoutParams lp = win.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            win.setAttributes(lp);
             View decor = win.getDecorView();
             if (decor != null && decor.getWindowInsetsController() != null) {
                 int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                         | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                 decor.getWindowInsetsController().setSystemBarsAppearance(mask, mask);
             }
-        } else if (Build.VERSION.SDK_INT >= 23) {
-            View decor = win.getDecorView();
-            decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        } else {
+            win.setStatusBarColor(Color.parseColor("#FBF9F5"));
+            win.setNavigationBarColor(Color.parseColor("#F6F4EF"));
+            if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams lp = win.getAttributes();
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                win.setAttributes(lp);
+            }
+            if (Build.VERSION.SDK_INT >= 23) {
+                View decor = win.getDecorView();
+                decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            }
         }
     }
 

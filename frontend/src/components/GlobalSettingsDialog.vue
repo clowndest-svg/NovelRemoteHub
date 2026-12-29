@@ -96,7 +96,7 @@
             </section>
 
             <!-- 分区 2：DeepSeek 直连配置 -->
-            <section class="gs-section">
+            <section id="gs-deepseek-section" ref="deepseekSectionRef" class="gs-section">
               <div class="gs-sec-head">
                 <h3 class="gs-sec-title">DeepSeek 官方 API 直连</h3>
                 <label class="gs-check inline"><input v-model="settings.deepseek_enabled" type="checkbox" /><span>启用</span></label>
@@ -107,6 +107,7 @@
                   <div class="gs-inline-group">
                     <input
                       id="gs-ds-key"
+                      ref="deepseekKeyInputRef"
                       v-model="settings.deepseek_api_key"
                       type="password"
                       autocomplete="off"
@@ -119,10 +120,24 @@
                       <span>{{ testingDeepSeek ? "检测中…" : "测试连通" }}</span>
                     </button>
                   </div>
+                  <p
+                    v-if="deepSeekFeedback.text"
+                    class="gs-inline-feedback"
+                    :class="deepSeekFeedback.tone"
+                    role="status"
+                  >
+                    {{ deepSeekFeedback.text }}
+                  </p>
                 </div>
                 <div class="gs-field">
                   <label class="gs-label" for="gs-ds-url">API Base URL</label>
-                  <input id="gs-ds-url" v-model.trim="settings.deepseek_base_url" class="ms-input" placeholder="https://api.deepseek.com" />
+                  <input
+                    id="gs-ds-url"
+                    v-model.trim="settings.deepseek_base_url"
+                    class="ms-input"
+                    placeholder="https://api.deepseek.com"
+                    @input="clearDeepSeekFeedback"
+                  />
                 </div>
                 <div class="gs-field">
                   <span class="gs-label">DeepSeek 默认模型</span>
@@ -239,7 +254,7 @@
               <div class="gs-sec-head">
                 <h3 class="gs-sec-title">软件版本与在线更新</h3>
                 <span class="gs-ver-pill tabular-nums">
-                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.1.1"}` }}
+                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.1.2"}` }}
                 </span>
               </div>
               <div class="gs-aw-status">
@@ -390,6 +405,8 @@ import ThemeChoice from "./ThemeChoice.vue";
 const props = defineProps({
   open: { type: Boolean, default: false },
   initialTab: { type: String, default: "settings" }, // 'settings' | 'trash'
+  focusSection: { type: String, default: "" },
+  isCloud: { type: Boolean, default: false },
   updateState: { type: Object, default: null },
   checkingUpdate: { type: Boolean, default: false }
 });
@@ -433,11 +450,14 @@ function triggerNativeAndroidUpdate() {
 }
 
 const dialogRef = ref(null);
+const deepseekSectionRef = ref(null);
+const deepseekKeyInputRef = ref(null);
 const activeTab = ref("settings");
 const loadingSettings = ref(false);
 const savingSettings = ref(false);
 const settingsError = ref("");
 const testingDeepSeek = ref(false);
+const deepSeekFeedback = reactive({ tone: "", text: "" });
 const triggeringAutoWrite = ref(false);
 const refreshingAutoWrite = ref(false);
 const autoWriteStatus = ref(null);
@@ -446,6 +466,32 @@ const trashItems = ref([]);
 const loadingTrash = ref(false);
 const trashError = ref("");
 const restoringId = ref("");
+
+// 仅同步与回传规范配置键，避免把接口兼容只读别名（deepseek_model / default_batch_count 等）原样回写覆盖用户修改
+const CANONICAL_SETTING_KEYS = [
+  "default_engine",
+  "default_model",
+  "default_effort",
+  "default_chapter_words",
+  "batch_count",
+  "writing_context_mode",
+  "writing_context_chars",
+  "auto_read_previous",
+  "auto_check_ledger",
+  "strict_tomato_layout",
+  "theme_mode",
+  "reader_font_size",
+  "deepseek_enabled",
+  "deepseek_api_key",
+  "deepseek_base_url",
+  "deepseek_default_model",
+  "auto_write_enabled",
+  "auto_write_chapters",
+  "auto_write_time",
+  "auto_write_engine_order",
+  "auto_write_fallback",
+  "auto_ensure_outline"
+];
 
 const settings = reactive({
   default_engine: "antigravity",
@@ -472,11 +518,19 @@ const settings = reactive({
   auto_ensure_outline: false
 });
 
-const engineChoices = [
-  { value: "antigravity", label: "Antigravity（本地 RPC）" },
-  { value: "codex", label: "Codex（本地 Desktop）" },
+const isCloudMode = computed(() => Boolean(props.isCloud || props.updateState?.is_cloud));
+
+const engineChoices = computed(() => [
+  {
+    value: "antigravity",
+    label: isCloudMode.value ? "Antigravity（仅桌面端）" : "Antigravity（本地 RPC）"
+  },
+  {
+    value: "codex",
+    label: isCloudMode.value ? "Codex（仅桌面端）" : "Codex（本地 Desktop）"
+  },
   { value: "deepseek", label: "DeepSeek API" }
-];
+]);
 const effortChoices = [
   { value: "high", label: "高（深度推演）" },
   { value: "max", label: "极限思考（Max）" },
@@ -524,7 +578,13 @@ function normalizeEffort(raw) {
   return "high";
 }
 
+function clearDeepSeekFeedback() {
+  deepSeekFeedback.tone = "";
+  deepSeekFeedback.text = "";
+}
+
 function onDeepSeekKeyInput() {
+  clearDeepSeekFeedback();
   const val = String(settings.deepseek_api_key || "").trim();
   if (val && val !== "********" && !settings.deepseek_enabled) {
     settings.deepseek_enabled = true;
@@ -670,8 +730,12 @@ async function loadSettings() {
     }
     const payload = data.settings || data;
     if (payload && typeof payload === "object") {
-      Object.assign(settings, payload);
-      settings.deepseek_default_model = normalizeDeepSeekModel(payload.deepseek_default_model);
+      for (const key of CANONICAL_SETTING_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(payload, key) && payload[key] !== undefined) {
+          settings[key] = payload[key];
+        }
+      }
+      settings.deepseek_default_model = normalizeDeepSeekModel(payload.deepseek_default_model ?? payload.deepseek_model);
       settings.default_effort = normalizeEffort(payload.default_effort);
       if (!payload.theme_mode || payload.theme_mode === "dark-gold") {
         settings.theme_mode = "light-paper";
@@ -690,21 +754,30 @@ async function loadSettings() {
   }
 }
 
+function buildCanonicalPayload() {
+  const out = {};
+  for (const key of CANONICAL_SETTING_KEYS) {
+    out[key] = Array.isArray(settings[key]) ? [...settings[key]] : settings[key];
+  }
+  return out;
+}
+
 async function saveSettings() {
   if (savingSettings.value) return;
   savingSettings.value = true;
+  const canonicalPayload = buildCanonicalPayload();
   try {
     const res = await novelApiFetch("/app_settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...settings })
+      body: JSON.stringify(canonicalPayload)
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.ok === false) {
       emit("toast", formatApiError(res, data, "保存全局设置失败"));
       return;
     }
-    emit("saved", { ...settings });
+    emit("saved", canonicalPayload);
     emit("toast", "全局设置已保存");
     close();
   } catch {
@@ -717,6 +790,7 @@ async function saveSettings() {
 async function testDeepSeek() {
   if (testingDeepSeek.value) return;
   testingDeepSeek.value = true;
+  clearDeepSeekFeedback();
   try {
     const res = await novelApiFetch("/test_deepseek", {
       method: "POST",
@@ -729,9 +803,15 @@ async function testDeepSeek() {
       })
     });
     const data = await res.json().catch(() => ({}));
-    emit("toast", data.message || (res.ok && data.ok !== false ? "DeepSeek 接口连通正常" : formatApiError(res, data, "连通测试失败")));
+    const ok = Boolean(res.ok && data?.ok !== false);
+    const msg = data.message || (ok ? "DeepSeek 接口连通正常" : formatApiError(res, data, "连通测试失败"));
+    deepSeekFeedback.tone = ok ? "ok" : "error";
+    deepSeekFeedback.text = msg;
+    emit("toast", msg);
   } catch {
-    emit("toast", "网络异常，DeepSeek 连通测试失败");
+    deepSeekFeedback.tone = "error";
+    deepSeekFeedback.text = "网络异常，DeepSeek 连通测试失败";
+    emit("toast", deepSeekFeedback.text);
   } finally {
     testingDeepSeek.value = false;
   }
@@ -809,15 +889,21 @@ function close() {
 }
 
 watch(
-  () => [props.open, props.initialTab],
-  async ([isOpen, tab]) => {
+  () => [props.open, props.initialTab, props.focusSection],
+  async ([isOpen, tab, focusSec]) => {
     if (isOpen) {
+      clearDeepSeekFeedback();
       activeTab.value = tab === "trash" ? "trash" : "settings";
       await nextTick();
       if (dialogRef.value && !dialogRef.value.open) {
         dialogRef.value.showModal();
       }
       await Promise.all([loadSettings(), loadTrash()]);
+      if (activeTab.value === "settings" && focusSec === "deepseek") {
+        await nextTick();
+        deepseekSectionRef.value?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+        deepseekKeyInputRef.value?.focus?.({ preventScroll: true });
+      }
     } else if (dialogRef.value?.open) {
       dialogRef.value.close();
     }
@@ -923,6 +1009,25 @@ watch(
 }
 .gs-inline-group .ms-input {
   flex: 1;
+  min-width: 0;
+}
+.gs-inline-feedback {
+  margin-top: 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.gs-inline-feedback.ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  border: 1px solid rgba(30, 126, 76, 0.25);
+}
+.gs-inline-feedback.error {
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+  border: 1px solid rgba(197, 48, 48, 0.28);
 }
 .gs-toggles {
   display: grid;

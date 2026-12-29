@@ -66,7 +66,7 @@
       </button>
     </div>
 
-    <div v-if="toastMsg" role="status" class="global-toast">{{ toastMsg }}</div>
+    <div v-if="toastMsg" ref="toastRef" popover="manual" role="status" class="global-toast">{{ toastMsg }}</div>
 
     <main class="app-main">
       <section v-if="store.booting.value" class="boot-state" aria-live="polite">
@@ -99,7 +99,7 @@
         @refresh-tasks="store.fetchTasks"
         @progress-saved="store.applyLocalProgress"
         @open-guide="openWorkflowGuide"
-        @open-settings="openGlobalDialog('settings')"
+        @open-settings="(sec) => openGlobalDialog('settings', sec)"
         @toast="showToast"
       />
 
@@ -123,6 +123,7 @@
       :mode="metaDialog.mode"
       :book="metaDialog.book"
       :engines="store.engines.value"
+      :is-cloud="Boolean(store.health.is_cloud)"
       :initial-type="metaDialog.initialType"
       @close="metaDialog.open = false"
       @saved="onBookMetaSaved"
@@ -132,6 +133,8 @@
     <GlobalSettingsDialog
       :open="globalDialog.open"
       :initial-tab="globalDialog.tab"
+      :focus-section="globalDialog.focusSection"
+      :is-cloud="Boolean(store.health.is_cloud)"
       :update-state="updateState"
       :checking-update="updateBusy"
       @close="globalDialog.open = false"
@@ -171,7 +174,7 @@
 
 <script setup>
 import { Activity, AlertTriangle, BookOpen, Compass, Download, Settings, Trash2, X } from "lucide-vue-next";
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import BookMetaDialog from "./components/BookMetaDialog.vue";
 import GlobalSettingsDialog from "./components/GlobalSettingsDialog.vue";
 import NovelLibraryView from "./components/NovelLibraryView.vue";
@@ -193,6 +196,7 @@ import { getBookId } from "./utils/novelLibrary.js";
 import { useNovelHubStore } from "./utils/useNovelHubStore.js";
 
 const toastMsg = ref("");
+const toastRef = ref(null);
 const dismissedLegacyAlert = ref(false);
 const activeBookId = ref("");
 const directRead = reactive({ relPath: "", seq: 0 });
@@ -201,12 +205,12 @@ const tasksDialogOpen = ref(false);
 const updateDialogOpen = ref(false);
 const updateBusy = ref(false);
 const metaDialog = reactive({ open: false, mode: "create", book: null, initialType: "million_long" });
-const globalDialog = reactive({ open: false, tab: "settings" });
+const globalDialog = reactive({ open: false, tab: "settings", focusSection: "" });
 const guideDialog = reactive({ open: false, tab: "million" });
 const updateState = reactive({
   status: "idle",
-  current_version: "3.1.1",
-  current_version_code: 30101,
+  current_version: "3.1.2",
+  current_version_code: 30102,
   auto_check: true,
   progress: 0,
   downloaded_bytes: 0,
@@ -222,11 +226,26 @@ let updatePollTimer = null;
 let updateStartupTimer = null;
 let toastTimer = null;
 
+function promoteToastPopover() {
+  const el = toastRef.value;
+  if (!el || typeof el.showPopover !== "function") return;
+  try {
+    // 每次弹出均重新置顶 Top Layer，确保在已打开的原生 <dialog>.showModal() 与遮罩之上清晰可见
+    if (typeof el.matches === "function" && el.matches(":popover-open")) {
+      el.hidePopover?.();
+    }
+    el.showPopover();
+  } catch {
+    // 非浏览器或旧版 WebView 静默降级为普通 fixed 浮层
+  }
+}
+
 function showToast(msg) {
   const text = String(msg || "").trim();
   toastMsg.value = text;
   clearTimeout(toastTimer);
   if (!text) return;
+  void nextTick(promoteToastPopover);
   const duration = text.length > 24 ? 4600 : 3400;
   toastTimer = setTimeout(() => {
     if (toastMsg.value === text) toastMsg.value = "";
@@ -398,7 +417,11 @@ function openCreateBook(initialType = "million_long") {
   metaDialog.open = true;
 }
 function openEditBook(book) { metaDialog.mode = "edit"; metaDialog.book = book; metaDialog.open = true; }
-function openGlobalDialog(tab) { globalDialog.tab = tab; globalDialog.open = true; }
+function openGlobalDialog(tab, focusSection = "") {
+  globalDialog.tab = tab;
+  globalDialog.focusSection = typeof focusSection === "string" ? focusSection : "";
+  globalDialog.open = true;
+}
 function openTasksModal() { void store.fetchTasks(); tasksDialogOpen.value = true; }
 function openWorkflowGuide(tab = "million") {
   guideDialog.tab = typeof tab === "string" && tab ? tab : "million";

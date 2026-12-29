@@ -477,7 +477,19 @@ class SecurityAndPlatformTests(unittest.TestCase):
             self.assertTrue(wake_doc.get("desktop_only"))
             self.assertIn("DeepSeek", wake_doc["message"])
 
-            # 3. 云端直接提交桌面引擎创作任务返回 400 明确提示（而非入队后失败）
+            # 3. 云端直接提交桌面引擎创作任务或 AI 初始化建书返回 400 明确提示（而非入队后失败）
+            st_init_bad, init_bad_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/books",
+                {"title": "不应创建的云端桌面书", "init_ai_settings": True, "engine": "antigravity"},
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_init_bad, 400)
+            self.assertIn("DeepSeek", init_bad_doc.get("detail", ""))
+
             st_bk, _ = self.req_json(
                 app_mod.app,
                 runner,
@@ -500,17 +512,70 @@ class SecurityAndPlatformTests(unittest.TestCase):
             self.assertEqual(st_task, 400)
             self.assertIn("DeepSeek", task_doc.get("detail", ""))
 
-            # 4. 非法设置参数返回 400 而非 500
-            st_bad, _ = self.req_json(
+            # 3b. 未启用 DeepSeek API Key 时提交 deepseek 任务立即返回 400，避免前端假提示“已派发”
+            st_ds_unconf, ds_unconf_doc = self.req_json(
                 app_mod.app,
                 runner,
-                "/novel/api/novel/app_settings",
-                {"auto_write_time": "invalid-time"},
+                "/novel/api/novel/tasks",
+                {"book_id": "云端测试卷", "workflow": "settings_expand", "engine": "deepseek", "prompt": "扩展设定"},
                 jar=jar,
                 host="scientificexploration.art",
                 scheme="https",
             )
-            self.assertEqual(st_bad, 400)
+            self.assertEqual(st_ds_unconf, 400)
+            self.assertIn("API Key", ds_unconf_doc.get("detail", ""))
+
+            # 4. 非法设置参数（含 25:99 越界时间）返回 400 而非 500
+            for bad_time in ("invalid-time", "25:99"):
+                st_bad, _ = self.req_json(
+                    app_mod.app,
+                    runner,
+                    "/novel/api/novel/app_settings",
+                    {"auto_write_time": bad_time},
+                    jar=jar,
+                    host="scientificexploration.art",
+                    scheme="https",
+                )
+                self.assertEqual(st_bad, 400, bad_time)
+
+            # 4b. 同时回传规范键与旧只读别名键（模拟前端回传 GET public_settings 后修改规范字段）时，规范键必须优先生效
+            st_get_cur, cur_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/app_settings",
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_get_cur, 200)
+            mixed_payload = {
+                "deepseek_default_model": "deepseek-v4-pro",
+                "batch_count": 5,
+                "writing_context_mode": "full",
+                "writing_context_chars": 128000,
+                "strict_tomato_layout": False,
+                # 尾部附加旧值别名，验证不会被覆盖
+                "deepseek_model": cur_doc["settings"]["deepseek_model"],
+                "default_batch_count": cur_doc["settings"]["default_batch_count"],
+                "context_mode": cur_doc["settings"]["context_mode"],
+                "context_budget": cur_doc["settings"]["context_budget"],
+                "strict_tomato": cur_doc["settings"]["strict_tomato"],
+            }
+            st_mix, mix_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/app_settings",
+                mixed_payload,
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_mix, 200, mix_doc)
+            self.assertEqual(mix_doc["settings"]["deepseek_default_model"], "deepseek-v4-pro")
+            self.assertEqual(mix_doc["settings"]["batch_count"], 5)
+            self.assertEqual(mix_doc["settings"]["writing_context_mode"], "full")
+            self.assertEqual(mix_doc["settings"]["writing_context_chars"], 128000)
+            self.assertIs(mix_doc["settings"]["strict_tomato_layout"], False)
 
             # 5. 保存 DeepSeek API Key 后无需等待 30s 缓存，下一次 GET /engines 立即返回 deepseek 可用
             st_save, save_doc = self.req_json(

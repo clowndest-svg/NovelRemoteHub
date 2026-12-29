@@ -134,12 +134,12 @@ test("GlobalSettingsDialog: DeepSeek 模型对齐 deepseek-flash/v4-pro，展示
   assert.match(text, /正在生成第 15 章/);
 });
 
-test("GlobalSettingsDialog: 旧中文 default_effort 归一化为 high，输入新 DeepSeek Key 自动勾选启用", async (t) => {
+test("GlobalSettingsDialog: 旧中文 default_effort 归一化为 high，输入新 DeepSeek Key 自动勾选启用，不回传只读别名并展示内联测试结果", async (t) => {
   const savedBodies = [];
   const dlg = mountComponent(
     t,
     GlobalSettingsDialog,
-    { open: true, initialTab: "settings" },
+    { open: true, initialTab: "settings", isCloud: true },
     {
       fetchRoute: async (path, opts) => {
         if (path.includes("/app_settings") && (!opts?.method || opts.method === "GET")) {
@@ -148,11 +148,23 @@ test("GlobalSettingsDialog: 旧中文 default_effort 归一化为 high，输入�
             settings: {
               default_engine: "antigravity",
               default_effort: "高",
+              batch_count: 1,
+              default_batch_count: 1,
+              strict_tomato_layout: true,
+              strict_tomato: true,
+              writing_context_mode: "layered",
+              context_mode: "layered",
+              writing_context_chars: 64000,
+              context_budget: 64000,
               deepseek_enabled: false,
               deepseek_api_key: "",
-              deepseek_default_model: "deepseek-flash"
+              deepseek_default_model: "deepseek-flash",
+              deepseek_model: "deepseek-flash"
             }
           };
+        }
+        if (path.includes("/test_deepseek") && opts?.method === "POST") {
+          return { ok: false, message: "API Key 不能为空" };
         }
         if (path.includes("/app_settings") && opts?.method === "POST") {
           savedBodies.push(JSON.parse(opts.body));
@@ -166,6 +178,9 @@ test("GlobalSettingsDialog: 旧中文 default_effort 归一化为 high，输入�
   await flushPromises();
 
   assert.match(dlg.fullText(), /高（深度推演）/);
+  await dlg.click("测试连通");
+  assert.match(dlg.fullText(), /API Key 不能为空/);
+
   const keyInput = dlg.nodes("input").find((el) => el.props.id === "gs-ds-key");
   assert.ok(keyInput);
   await dlg.type(keyInput, "sk-new-test-key");
@@ -174,6 +189,10 @@ test("GlobalSettingsDialog: 旧中文 default_effort 归一化为 high，输入�
   assert.equal(savedBodies[0].default_effort, "high");
   assert.equal(savedBodies[0].deepseek_enabled, true);
   assert.equal(savedBodies[0].deepseek_api_key, "sk-new-test-key");
+  // 绝不回传旧只读别名键
+  for (const aliasKey of ["deepseek_model", "default_batch_count", "context_mode", "context_budget", "strict_tomato"]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(savedBodies[0], aliasKey), false, `should not send alias ${aliasKey}`);
+  }
 });
 
 test("WorkflowGuideDialog: 3 档体量 SOP 指南切换并携带对应 novelType 触发新建", async (t) => {

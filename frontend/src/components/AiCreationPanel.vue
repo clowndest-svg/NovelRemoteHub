@@ -122,7 +122,7 @@
               v-if="showConfigDeepSeekBtn"
               type="button"
               class="ms-btn ai-alert-btn"
-              @click="emit('open-settings')"
+              @click="emit('open-settings', 'deepseek')"
             >
               配置 DeepSeek API
             </button>
@@ -779,6 +779,7 @@ function saveAgentPrefs() {
 }
 
 function syncEngineSelection(manual = false) {
+  const prevEngine = form.engine;
   const prefs = loadSavedAgentPrefs();
   const findById = (id) => engineList.value.find((e) => e.id === id) || null;
   if (!manual) {
@@ -804,6 +805,12 @@ function syncEngineSelection(manual = false) {
     }
   } else if (!findById(form.engine) && engineList.value.length) {
     form.engine = (engineList.value.find((e) => e.available !== false) || engineList.value[0]).id;
+  }
+  // 当切换引擎或当前引擎恢复为在线可用（如刚保存 DeepSeek API Key）时，立即清除过期的失败横幅
+  const activeEng = findById(form.engine);
+  if (form.engine !== prevEngine || (activeEng && activeEng.available !== false && wakeFeedback.tone === "error")) {
+    wakeFeedback.tone = "";
+    wakeFeedback.text = "";
   }
   const models = currentModels.value;
   const saved = prefs[form.engine] || {};

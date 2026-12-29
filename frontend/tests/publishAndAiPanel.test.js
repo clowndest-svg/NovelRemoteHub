@@ -401,7 +401,7 @@ test("formatApiError 与 AiCreationPanel 云端引擎引导：不吞 HTTP 200 ok
   ls.clear();
   ls.setItem("tmg_agent_prefs", JSON.stringify({ _engine: "antigravity" }));
   const toasts = [];
-  let openedSettings = 0;
+  let openedSettingsSec = "";
   const cloudEngines = [
     { id: "deepseek", name: "DeepSeek (官方直连 API)", available: false, models: [], reason: "DeepSeek 官方 API 未启用，请在系统设置中开启并填入 API Key。" },
     { id: "antigravity", name: "Antigravity", available: false, desktop_only: true, models: [], reason: "Antigravity 仅支持在 Windows 桌面客户端本机运行" },
@@ -418,7 +418,7 @@ test("formatApiError 与 AiCreationPanel 云端引擎引导：不吞 HTTP 200 ok
       engines: cloudEngines,
       tasks: [],
       isCloud: true,
-      onOpenSettings: () => { openedSettings += 1; },
+      onOpenSettings: (sec) => { openedSettingsSec = String(sec || ""); },
       onToast: (m) => toasts.push(String(m))
     },
     {
@@ -437,9 +437,25 @@ test("formatApiError 与 AiCreationPanel 云端引擎引导：不吞 HTTP 200 ok
   assert.equal(panel.compRef.value.form.engine, "deepseek");
   assert.match(panel.fullText(), /需先配置 DeepSeek 官方 API Key/);
   await panel.click("配置 DeepSeek API");
-  assert.equal(openedSettings, 1);
+  assert.equal(openedSettingsSec, "deepseek");
 
   await panel.click("觉醒/连通测试");
   assert.ok(toasts.some((m) => m.includes("未启用或未配置 DeepSeek 官方 API Key")));
   assert.equal(toasts.some((m) => m === "唤醒检测引擎失败"), false);
+  assert.match(panel.fullText(), /引擎连通检测未通过/);
+
+  // 3. 保存 DeepSeek API Key 后引擎列表刷新为在线可用时，必须自动清除残留的失败横幅
+  panel.state.engines = [
+    {
+      id: "deepseek",
+      name: "DeepSeek (官方直连 API)",
+      available: true,
+      default_model: "deepseek-flash",
+      models: [{ id: "deepseek-flash", label: "deepseek-flash", efforts: [{ id: "high", name: "深度思考" }] }]
+    },
+    ...cloudEngines.slice(1)
+  ];
+  await flushPromises();
+  assert.doesNotMatch(panel.fullText(), /引擎连通检测未通过/);
+  assert.match(panel.fullText(), /在线可用/);
 });

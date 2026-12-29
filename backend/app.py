@@ -1170,6 +1170,14 @@ def api_novel_books() -> dict[str, Any]:
 @app.post("/api/novel/books")
 @app.post("/api/novel/books/create")
 def api_novel_create_book(req: CreateBookReq) -> dict[str, Any]:
+    if req.init_ai_settings:
+        init_eng = novel_engines.canonical_engine(req.engine or "deepseek")
+        if IS_CLOUD and init_eng in ("antigravity", "codex"):
+            label = "Antigravity" if init_eng == "antigravity" else "ChatGPT（Codex）"
+            raise HTTPException(
+                status_code=400,
+                detail=f"云端模式暂不支持本地桌面引擎 {label}，请先切换为「DeepSeek (官方直连 API)」并在全局设置中配置 API Key。",
+            )
     try:
         created = novel_manager.create_book(
             req.title.strip(),
@@ -2072,6 +2080,13 @@ def api_novel_submit_task(req: SubmitTaskReq) -> dict[str, Any]:
             status_code=400,
             detail=f"云端模式暂不支持本地桌面引擎 {label}，请先切换为「DeepSeek (官方直连 API)」并在全局设置中配置 API Key。",
         )
+    if resolved_eng == "deepseek":
+        ds_cfg = novel_engines.deepseek.get_deepseek_config(_settings_dir())
+        if not ds_cfg.get("enabled"):
+            raise HTTPException(
+                status_code=400,
+                detail="DeepSeek 官方 API 尚未启用或未配置 API Key，请先在「全局设置」中填入 API Key 并保存。",
+            )
     runner = get_task_runner()
     extra_data = dict(req.params or {})
     if req.target_rel_path:

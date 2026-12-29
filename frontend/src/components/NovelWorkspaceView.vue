@@ -103,7 +103,7 @@
         @refresh-tasks="emit('refresh-tasks')"
         @refresh-chapters="loadChapters"
         @open-guide="(tab) => emit('open-guide', tab)"
-        @open-settings="emit('open-settings')"
+        @open-settings="(sec) => emit('open-settings', sec)"
         @toast="(m) => emit('toast', m)"
       />
 
@@ -244,9 +244,15 @@ const bookCoverSrc = computed(() =>
 const totalWords = computed(() =>
   chapters.value.reduce((acc, c) => acc + (Number(c.word_count || c.char_count) || 0), 0)
 );
-const defaultEngine = computed(
-  () => props.engines.find((e) => e.available !== false)?.id || props.engines[0]?.id || "deepseek"
-);
+const defaultEngine = computed(() => {
+  const avail = props.engines.find((e) => e.available !== false);
+  if (avail) return avail.id;
+  if (props.isCloud) {
+    const ds = props.engines.find((e) => e.id === "deepseek");
+    if (ds) return ds.id;
+  }
+  return props.engines[0]?.id || "deepseek";
+});
 
 const progressQueue = createNovelProgressQueue({
   request: novelApiFetch,

@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 APP_NAME = "墨枢书阁"
-APP_VERSION = "3.1.1"
-APP_VERSION_CODE = 30101
-APP_RELEASE_NOTES = "v3.1.1 修复手机端顶栏安全区双倍留白、Toast 遮挡顶栏与工作台多标签竖向挤压；修复云端引擎唤醒报错吞信息及保存 DeepSeek 密钥后的引擎缓存延迟。"
+APP_VERSION = "3.1.2"
+APP_VERSION_CODE = 30102
+APP_RELEASE_NOTES = "v3.1.2 修复全局设置中模型/批量/上下文等 5 项保存被旧别名覆盖的缺陷、修复弹窗打开时 Toast 被顶层遮罩遮挡问题、清除配置 DeepSeek 后的残留报错横幅，并统一 Android 11–15 安全区与软键盘适配。"
 APK_COMPAT_VERSION = "2.5.1"
 
 DEFAULT_UPDATE_SERVER_URL = "https://scientificexploration.art/novel"
