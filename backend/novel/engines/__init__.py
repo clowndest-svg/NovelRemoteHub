@@ -19,8 +19,9 @@ def catalog(
     config_dir: Optional[Union[str, Path]] = None,
     *,
     include_unavailable_deepseek: bool = True,
+    is_cloud: bool = False,
 ) -> dict[str, Any]:
-    """统一探测本机 DeepSeek / Antigravity / Codex 三引擎可用状态与模型列表。"""
+    """统一探测本机或云端 DeepSeek / Antigravity / Codex 三引擎可用状态与模型列表。"""
     resolved_root = resolve_workspace_root(workspace_root)
     engines_list: list[dict[str, Any]] = []
 
@@ -47,8 +48,28 @@ def catalog(
         ("antigravity", "Antigravity", lambda: antigravity.discover(workspace_root=resolved_root)),
         ("codex", "ChatGPT（Codex）", lambda: codex.CLIENT.discover(workspace_root=resolved_root)),
     ):
+        if is_cloud:
+            msg = (
+                f"{name} 仅支持在 Windows 桌面客户端本机运行；"
+                "手机/云端请切换「DeepSeek (官方直连 API)」并在全局设置中配置 API Key。"
+            )
+            engines_list.append(
+                {
+                    "id": identifier,
+                    "name": name,
+                    "available": False,
+                    "desktop_only": True,
+                    "models": [],
+                    "default_model": "",
+                    "error": msg,
+                    "reason": msg,
+                }
+            )
+            continue
         try:
-            engines_list.append(discover_fn())
+            item = discover_fn()
+            item.setdefault("desktop_only", False)
+            engines_list.append(item)
         except Exception as error:
             msg = str(error)[:500]
             engines_list.append(
@@ -56,6 +77,7 @@ def catalog(
                     "id": identifier,
                     "name": name,
                     "available": False,
+                    "desktop_only": False,
                     "models": [],
                     "default_model": "",
                     "error": msg,
@@ -63,7 +85,7 @@ def catalog(
                 }
             )
 
-    return {"engines": engines_list, "updated_at": time.time()}
+    return {"engines": engines_list, "updated_at": time.time(), "is_cloud": bool(is_cloud)}
 
 
 def new_conversation(

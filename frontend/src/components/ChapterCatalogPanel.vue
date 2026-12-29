@@ -994,6 +994,21 @@ defineExpose({
 }
 
 @media (max-width: 768px) {
+  .catalog-panel {
+    height: auto;
+    overflow: visible;
+  }
+  .cat-tree-scroll {
+    flex: none;
+    overflow: visible;
+    padding-right: 0;
+  }
+  .cat-virtual-viewport,
+  .cat-virtual-viewport.in-vol {
+    flex: none;
+    height: min(64dvh, 520px);
+    max-height: min(64dvh, 520px);
+  }
   .cat-search-group {
     width: 100%;
   }

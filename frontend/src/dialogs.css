@@ -183,6 +183,12 @@
   flex-shrink: 0;
   color: var(--dialog-muted);
 }
+.tm-choice-trigger:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+  background: var(--bg-elevated, #EFECE4);
+  color: var(--text-muted, #7C7367);
+}
 .tm-choice-trigger:hover:not(:disabled) {
   border-color: var(--gold, #B8862D);
 }

@@ -1399,6 +1399,25 @@ defineExpose({
   }
 }
 @media (max-width: 768px) {
+  .editor-view {
+    height: auto;
+    overflow: visible;
+  }
+  .ed-workspace {
+    flex: none;
+    overflow: visible;
+  }
+  .ed-main-pane {
+    flex: none;
+    min-height: 360px;
+  }
+  .ed-drawer {
+    max-height: none;
+    overflow: visible;
+  }
+  .ed-drawer-body {
+    max-height: 360px;
+  }
   .ed-chap-picker {
     width: 100%;
   }
@@ -1419,6 +1438,7 @@ defineExpose({
     justify-content: flex-end;
   }
   .ed-textarea {
+    min-height: 300px;
     font-size: 16px;
     padding: 14px;
   }

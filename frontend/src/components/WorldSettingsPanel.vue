@@ -963,14 +963,45 @@ defineExpose({ loadList, openDoc });
 }
 
 @media (max-width: 768px) {
+  /* 移动端随工作台单一滚动容器自然展开，彻底避免设定预览区被压扁为 80px */
+  .settings-panel {
+    height: auto;
+    overflow: visible;
+  }
+  .ws-bar-right {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .ws-bar-right .ms-btn {
+    min-height: 40px;
+    padding: 6px 8px;
+    font-size: 13px;
+  }
   .ws-body {
+    flex: none;
     flex-direction: column;
+    overflow: visible;
   }
   .ws-sidebar {
     width: 100%;
-    max-height: 250px;
+    max-height: 210px;
+  }
+  .ws-editor-pane {
+    flex: none;
+    min-height: 380px;
+    overflow: visible;
+  }
+  .ws-preview-scroll {
+    flex: none;
+    overflow: visible;
+    min-height: 260px;
+    padding: 14px 14px 18px;
   }
   .ws-textarea {
+    flex: none;
+    min-height: 320px;
     font-size: 16px;
   }
 }

@@ -88,16 +88,18 @@
         :engines="store.engines.value"
         :tasks="store.tasks.value"
         :sse-connected="store.sseConnected.value"
+        :is-cloud="Boolean(store.health.is_cloud)"
         :direct-read-rel-path="directRead.relPath"
         :direct-read-seq="directRead.seq"
         @back-library="goLibrary"
         @edit-book="openEditBook"
         @toggle-shelf="store.toggleShelf"
         @refresh-books="refreshBooksSync"
-        @refresh-engines="store.fetchEngines"
+        @refresh-engines="(opts) => store.fetchEngines(opts)"
         @refresh-tasks="store.fetchTasks"
         @progress-saved="store.applyLocalProgress"
         @open-guide="openWorkflowGuide"
+        @open-settings="openGlobalDialog('settings')"
         @toast="showToast"
       />
 
@@ -133,7 +135,7 @@
       :update-state="updateState"
       :checking-update="updateBusy"
       @close="globalDialog.open = false"
-      @saved="store.fetchEngines"
+      @saved="() => store.fetchEngines({ refresh: true })"
       @restored="onTrashRestored"
       @check-update="handleManualUpdateCheck"
       @open-update="openUpdateDialog"
@@ -203,8 +205,8 @@ const globalDialog = reactive({ open: false, tab: "settings" });
 const guideDialog = reactive({ open: false, tab: "million" });
 const updateState = reactive({
   status: "idle",
-  current_version: "3.1.0",
-  current_version_code: 30100,
+  current_version: "3.1.1",
+  current_version_code: 30101,
   auto_check: true,
   progress: 0,
   downloaded_bytes: 0,
@@ -218,10 +220,17 @@ const updateState = reactive({
 let pollTimer = null;
 let updatePollTimer = null;
 let updateStartupTimer = null;
+let toastTimer = null;
 
 function showToast(msg) {
-  toastMsg.value = String(msg || "");
-  setTimeout(() => { if (toastMsg.value === msg) toastMsg.value = ""; }, 3200);
+  const text = String(msg || "").trim();
+  toastMsg.value = text;
+  clearTimeout(toastTimer);
+  if (!text) return;
+  const duration = text.length > 24 ? 4600 : 3400;
+  toastTimer = setTimeout(() => {
+    if (toastMsg.value === text) toastMsg.value = "";
+  }, duration);
 }
 
 const store = useNovelHubStore({
@@ -443,6 +452,7 @@ onBeforeUnmount(() => {
   clearInterval(pollTimer);
   clearInterval(updatePollTimer);
   clearTimeout(updateStartupTimer);
+  clearTimeout(toastTimer);
   store.dispose();
   if (typeof window !== "undefined" && window.__handleNativeBack === handleNativeBack) {
     delete window.__handleNativeBack;

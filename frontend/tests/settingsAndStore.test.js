@@ -134,6 +134,48 @@ test("GlobalSettingsDialog: DeepSeek 模型对齐 deepseek-flash/v4-pro，展示
   assert.match(text, /正在生成第 15 章/);
 });
 
+test("GlobalSettingsDialog: 旧中文 default_effort 归一化为 high，输入新 DeepSeek Key 自动勾选启用", async (t) => {
+  const savedBodies = [];
+  const dlg = mountComponent(
+    t,
+    GlobalSettingsDialog,
+    { open: true, initialTab: "settings" },
+    {
+      fetchRoute: async (path, opts) => {
+        if (path.includes("/app_settings") && (!opts?.method || opts.method === "GET")) {
+          return {
+            ok: true,
+            settings: {
+              default_engine: "antigravity",
+              default_effort: "高",
+              deepseek_enabled: false,
+              deepseek_api_key: "",
+              deepseek_default_model: "deepseek-flash"
+            }
+          };
+        }
+        if (path.includes("/app_settings") && opts?.method === "POST") {
+          savedBodies.push(JSON.parse(opts.body));
+          return { ok: true };
+        }
+        if (path.includes("/auto_write/status")) return { ok: true, enabled: false };
+        return { ok: true };
+      }
+    }
+  );
+  await flushPromises();
+
+  assert.match(dlg.fullText(), /高（深度推演）/);
+  const keyInput = dlg.nodes("input").find((el) => el.props.id === "gs-ds-key");
+  assert.ok(keyInput);
+  await dlg.type(keyInput, "sk-new-test-key");
+  await dlg.click("保存全局设置");
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0].default_effort, "high");
+  assert.equal(savedBodies[0].deepseek_enabled, true);
+  assert.equal(savedBodies[0].deepseek_api_key, "sk-new-test-key");
+});
+
 test("WorkflowGuideDialog: 3 档体量 SOP 指南切换并携带对应 novelType 触发新建", async (t) => {
   const createdTypes = [];
   const dlg = mountComponent(t, WorkflowGuideDialog, {

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { formatApiError } from "../src/utils/api.js";
 import { formatPlatformPublish } from "../src/utils/novelLibrary.js";
 import { compileComponent, flushPromises, installTestStorages, mountComponent } from "./_testHelpers.js";
 
@@ -385,4 +386,60 @@ test("AiCreationPanel: 离线默认 deepseek-flash、唤醒测试、目标章角
   assert.equal(wakeCalls[0].engine, "deepseek");
   await panel.click("SOP 指南");
   assert.deepEqual(emittedGuides, ["million"]);
+});
+
+test("formatApiError 与 AiCreationPanel 云端引擎引导：不吞 HTTP 200 ok=false 真实诊断并优先引导 DeepSeek", async (t) => {
+  // 1. HTTP 200 + { ok: false, message } 必须透出真实原因，绝不退回通用 fallback
+  const msg200 = formatApiError(
+    { ok: true, status: 200 },
+    { ok: false, message: "Antigravity 仅支持在 Windows 桌面客户端本机运行" },
+    "唤醒检测引擎失败"
+  );
+  assert.equal(msg200, "Antigravity 仅支持在 Windows 桌面客户端本机运行");
+
+  // 2. 云端模式下即使本地缓存曾记住 antigravity，也优先回落 DeepSeek 并提供「配置 DeepSeek API」引导
+  ls.clear();
+  ls.setItem("tmg_agent_prefs", JSON.stringify({ _engine: "antigravity" }));
+  const toasts = [];
+  let openedSettings = 0;
+  const cloudEngines = [
+    { id: "deepseek", name: "DeepSeek (官方直连 API)", available: false, models: [], reason: "DeepSeek 官方 API 未启用，请在系统设置中开启并填入 API Key。" },
+    { id: "antigravity", name: "Antigravity", available: false, desktop_only: true, models: [], reason: "Antigravity 仅支持在 Windows 桌面客户端本机运行" },
+    { id: "codex", name: "ChatGPT（Codex）", available: false, desktop_only: true, models: [], reason: "ChatGPT（Codex）仅支持在 Windows 桌面客户端本机运行" }
+  ];
+
+  const panel = mountComponent(
+    t,
+    AiCreationPanel,
+    {
+      bookId: "qin",
+      bookTitle: "大秦物理录",
+      chapters: [{ rel_path: "第一卷/第080章.md", filename: "第080章.md", title: "第080章" }],
+      engines: cloudEngines,
+      tasks: [],
+      isCloud: true,
+      onOpenSettings: () => { openedSettings += 1; },
+      onToast: (m) => toasts.push(String(m))
+    },
+    {
+      fetchRoute: async (path, opts) => {
+        if (path.includes("/writing_memory?")) return { ok: true, characters: [], open_threads: [], review_history: [], last_hook: "" };
+        if (path.includes("/outline_check?")) return { ok: true, check: { ready: true, start_chapter: 81, target_count: 1 } };
+        if (path.endsWith("/engines/wake") && opts.method === "POST") {
+          return { ok: false, engine: "deepseek", message: "未启用或未配置 DeepSeek 官方 API Key" };
+        }
+        return { ok: true };
+      }
+    }
+  );
+  await flushPromises();
+
+  assert.equal(panel.compRef.value.form.engine, "deepseek");
+  assert.match(panel.fullText(), /需先配置 DeepSeek 官方 API Key/);
+  await panel.click("配置 DeepSeek API");
+  assert.equal(openedSettings, 1);
+
+  await panel.click("觉醒/连通测试");
+  assert.ok(toasts.some((m) => m.includes("未启用或未配置 DeepSeek 官方 API Key")));
+  assert.equal(toasts.some((m) => m === "唤醒检测引擎失败"), false);
 });

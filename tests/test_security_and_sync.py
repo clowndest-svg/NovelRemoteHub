@@ -428,6 +428,115 @@ class SecurityAndPlatformTests(unittest.TestCase):
         self.assertIn("?mode=ro", text_sh)
         self.assertIn("allowed-hosts.conf", text_sh)
 
+    def test_cloud_engines_wake_and_settings_cache_invalidation(self) -> None:
+        """验证云端引擎标记 desktop_only、唤醒清晰提示、非法设置返回 400 及保存设置立即失效引擎缓存。"""
+        with offline_hub(cloud_mode=True, device_key="cloud-test-secret-key-01") as (_root, _cfg, _db, app_mod, runner):
+            jar = http.cookiejar.CookieJar()
+            st_bind, bind_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/device/bind",
+                {"key": "cloud-test-secret-key-01"},
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_bind, 200)
+            self.assertTrue(bind_doc["ok"])
+
+            # 1. 首次拉取引擎列表：云端模式下 antigravity / codex 标注 desktop_only 且提示清晰
+            st_eng, eng_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/engines",
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_eng, 200)
+            self.assertTrue(eng_doc["is_cloud"])
+            by_id = {e["id"]: e for e in eng_doc["engines"]}
+            self.assertFalse(by_id["deepseek"]["available"])
+            self.assertFalse(by_id["antigravity"]["available"])
+            self.assertTrue(by_id["antigravity"].get("desktop_only"))
+            self.assertIn("Windows 桌面客户端", by_id["antigravity"]["reason"])
+            self.assertTrue(by_id["codex"].get("desktop_only"))
+
+            # 2. 云端唤醒本地桌面引擎快速返回可操作说明，不尝试拉起 exe
+            st_wake, wake_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/engines/wake",
+                {"engine": "antigravity"},
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_wake, 200)
+            self.assertFalse(wake_doc["ok"])
+            self.assertTrue(wake_doc.get("desktop_only"))
+            self.assertIn("DeepSeek", wake_doc["message"])
+
+            # 3. 云端直接提交桌面引擎创作任务返回 400 明确提示（而非入队后失败）
+            st_bk, _ = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/books",
+                {"title": "云端测试卷"},
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_bk, 200)
+            st_task, task_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/tasks",
+                {"book_id": "云端测试卷", "workflow": "serial", "engine": "antigravity", "count": 1},
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_task, 400)
+            self.assertIn("DeepSeek", task_doc.get("detail", ""))
+
+            # 4. 非法设置参数返回 400 而非 500
+            st_bad, _ = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/app_settings",
+                {"auto_write_time": "invalid-time"},
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_bad, 400)
+
+            # 5. 保存 DeepSeek API Key 后无需等待 30s 缓存，下一次 GET /engines 立即返回 deepseek 可用
+            st_save, save_doc = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/app_settings",
+                {"deepseek_enabled": True, "deepseek_api_key": "sk-test-valid-placeholder-key"},
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_save, 200)
+            self.assertTrue(save_doc["ok"])
+
+            st_eng2, eng_doc2 = self.req_json(
+                app_mod.app,
+                runner,
+                "/novel/api/novel/engines",
+                jar=jar,
+                host="scientificexploration.art",
+                scheme="https",
+            )
+            self.assertEqual(st_eng2, 200)
+            by_id2 = {e["id"]: e for e in eng_doc2["engines"]}
+            self.assertTrue(by_id2["deepseek"]["available"])
+
     def test_backend_annotations_eagerly_resolvable_for_python311(self) -> None:
         """模拟 Python 3.11 立即求值全部类型注解，覆盖 backend/*.py 与 backend/novel/**/*.py。"""
         backend_dir = Path(__file__).resolve().parents[1] / "backend"

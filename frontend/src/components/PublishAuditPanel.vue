@@ -1631,9 +1631,9 @@ defineExpose({
 
 @media (max-width: 768px) {
   .publish-panel {
-    overflow-y: auto;
-    overflow-x: hidden;
-    padding-right: 2px;
+    height: auto;
+    overflow: visible;
+    padding-right: 0;
   }
   .pub-scroll-body {
     flex: none;

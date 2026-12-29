@@ -62,7 +62,12 @@
 
         <div class="ai-select-grid">
           <div class="ai-field">
-            <span class="ai-label">执行引擎</span>
+            <div class="ai-label-row">
+              <span class="ai-label">执行引擎</span>
+              <span class="ai-eng-pill" :class="currentEngineAvailable ? 'ok' : 'off'">
+                {{ currentEngineBadgeText }}
+              </span>
+            </div>
             <ThemeChoice
               v-model="form.engine"
               label="执行引擎"
@@ -76,7 +81,7 @@
               v-model="form.model"
               label="模型选择"
               :options="modelChoices"
-              placeholder="自动选择默认模型"
+              :placeholder="currentEngineAvailable ? '自动选择默认模型' : '引擎未就绪（暂无模型）'"
               @change="onModelChange"
             />
           </div>
@@ -87,9 +92,40 @@
               label="思考等级"
               :options="effortChoices"
               :disabled="effortChoices.length < 2"
-              placeholder="模型默认"
+              :placeholder="effortChoices.length ? '模型默认' : '暂无可选等级'"
               @change="saveAgentPrefs"
             />
+          </div>
+        </div>
+
+        <!-- 引擎离线/云端模式说明与一键切换/配置引导 -->
+        <div
+          v-if="!currentEngineAvailable || wakeFeedback.text"
+          class="ai-engine-alert"
+          :class="wakeFeedback.tone || (currentEngineAvailable ? 'ok' : 'warn')"
+          role="status"
+        >
+          <div class="ai-engine-alert-copy">
+            <strong>{{ engineAlertTitle }}</strong>
+            <p>{{ wakeFeedback.text || currentEngineReason }}</p>
+          </div>
+          <div class="ai-engine-alert-ops">
+            <button
+              v-if="showSwitchToDeepSeekBtn"
+              type="button"
+              class="ms-btn ai-alert-btn"
+              @click="switchToDeepSeek"
+            >
+              切换至 DeepSeek
+            </button>
+            <button
+              v-if="showConfigDeepSeekBtn"
+              type="button"
+              class="ms-btn ai-alert-btn"
+              @click="emit('open-settings')"
+            >
+              配置 DeepSeek API
+            </button>
           </div>
         </div>
 
@@ -357,10 +393,11 @@ const props = defineProps({
   chapters: { type: Array, default: () => [] },
   engines: { type: Array, default: () => [] },
   tasks: { type: Array, default: () => [] },
-  sseConnected: { type: Boolean, default: false }
+  sseConnected: { type: Boolean, default: false },
+  isCloud: { type: Boolean, default: false }
 });
 
-const emit = defineEmits(["refresh-engines", "refresh-tasks", "refresh-chapters", "open-guide", "toast"]);
+const emit = defineEmits(["refresh-engines", "refresh-tasks", "refresh-chapters", "open-guide", "open-settings", "toast"]);
 
 const workflowOptions = [
   { id: "serial", label: "连载续写" },
@@ -389,6 +426,7 @@ const form = reactive({
 
 const refreshingEngines = ref(false);
 const wakingEngine = ref(false);
+const wakeFeedback = reactive({ tone: "", text: "" });
 const dispatching = ref(false);
 const dispatchNotice = ref("");
 const cancellingId = ref("");
@@ -430,12 +468,64 @@ const engineChoices = computed(() =>
   engineList.value.map((e) => ({
     value: e.id,
     label: e.name || e.id,
-    detail: e.available === false ? e.reason || "离线" : "在线可用"
+    detail:
+      e.available === false
+        ? e.desktop_only
+          ? "仅限 Windows 桌面端"
+          : e.reason || e.error || "离线"
+        : "在线可用"
   }))
 );
 
 const currentEngineObj = computed(
   () => engineList.value.find((e) => e.id === form.engine) || engineList.value[0] || null
+);
+
+const currentEngineAvailable = computed(() => currentEngineObj.value?.available !== false);
+
+const currentEngineBadgeText = computed(() => {
+  const e = currentEngineObj.value;
+  if (!e) return "未探测";
+  if (e.available !== false) return "在线可用";
+  if (e.desktop_only || (props.isCloud && e.id !== "deepseek")) return "仅限桌面端";
+  if (e.id === "deepseek") return "未配置 API";
+  return "当前离线";
+});
+
+const currentEngineReason = computed(() => {
+  const e = currentEngineObj.value;
+  if (!e) return "";
+  if (e.reason || e.error) return String(e.reason || e.error);
+  if (e.id === "deepseek") return "DeepSeek 官方 API 尚未启用，请在「全局设置」中填入 API Key 并保存。";
+  if (props.isCloud || e.desktop_only) {
+    return `${e.name || e.id} 仅支持在 Windows 桌面端本机运行；手机/云端请切换为 DeepSeek 官方 API。`;
+  }
+  return `${e.name || e.id} 当前未连接，请先启动对应客户端或点击「觉醒/连通测试」。`;
+});
+
+const engineAlertTitle = computed(() => {
+  if (wakeFeedback.tone === "ok") return "引擎连通检测通过";
+  if (wakeFeedback.tone === "error") return "引擎连通检测未通过";
+  const e = currentEngineObj.value;
+  if (e?.desktop_only || (props.isCloud && e?.id !== "deepseek")) return "云端/手机端不支持本地桌面引擎";
+  if (e?.id === "deepseek") return "需先配置 DeepSeek 官方 API Key";
+  return "所选创作引擎暂未就绪";
+});
+
+const showSwitchToDeepSeekBtn = computed(
+  () =>
+    !currentEngineAvailable.value &&
+    form.engine !== "deepseek" &&
+    engineList.value.some((e) => e.id === "deepseek") &&
+    Boolean(props.isCloud || currentEngineObj.value?.desktop_only || engineList.value.some((e) => e.id === "deepseek" && e.available !== false))
+);
+
+const showConfigDeepSeekBtn = computed(
+  () =>
+    !currentEngineAvailable.value &&
+    (form.engine === "deepseek" ||
+      ((props.isCloud || currentEngineObj.value?.desktop_only) &&
+        !engineList.value.some((e) => e.id === "deepseek" && e.available !== false)))
 );
 
 const currentModels = computed(() => catalogModels(currentEngineObj.value));
@@ -688,13 +778,32 @@ function saveAgentPrefs() {
   } catch {}
 }
 
-function syncEngineSelection() {
+function syncEngineSelection(manual = false) {
   const prefs = loadSavedAgentPrefs();
-  if (prefs._engine && engineList.value.some((e) => e.id === prefs._engine) && !form.model) {
-    form.engine = prefs._engine;
-  } else if (!engineList.value.some((e) => e.id === form.engine) && engineList.value.length) {
-    const avail = engineList.value.find((e) => e.available !== false) || engineList.value[0];
-    form.engine = avail.id;
+  const findById = (id) => engineList.value.find((e) => e.id === id) || null;
+  if (!manual) {
+    const savedEng = prefs._engine ? findById(prefs._engine) : null;
+    const firstAvail = engineList.value.find((e) => e.available !== false) || null;
+    const dsEng = findById("deepseek");
+    const current = findById(form.engine);
+    if (savedEng && savedEng.available !== false && !form.model) {
+      form.engine = savedEng.id;
+    } else if (firstAvail && (!current || current.available === false)) {
+      form.engine = firstAvail.id;
+    } else if (
+      (props.isCloud || savedEng?.desktop_only || current?.desktop_only) &&
+      dsEng &&
+      (!current || current.available === false)
+    ) {
+      // 云端/手机端在无可用本地引擎时优先停留在 DeepSeek，避免落入不可用的桌面专属引擎
+      form.engine = dsEng.id;
+    } else if (savedEng && !form.model) {
+      form.engine = savedEng.id;
+    } else if (!current && engineList.value.length) {
+      form.engine = engineList.value[0].id;
+    }
+  } else if (!findById(form.engine) && engineList.value.length) {
+    form.engine = (engineList.value.find((e) => e.available !== false) || engineList.value[0]).id;
   }
   const models = currentModels.value;
   const saved = prefs[form.engine] || {};
@@ -709,10 +818,17 @@ function syncEngineSelection() {
 }
 
 function onEngineChange() {
+  wakeFeedback.tone = "";
+  wakeFeedback.text = "";
   form.model = "";
   form.effort = "";
-  syncEngineSelection();
+  syncEngineSelection(true);
   saveAgentPrefs();
+}
+
+function switchToDeepSeek() {
+  form.engine = "deepseek";
+  onEngineChange();
 }
 
 function onModelChange() {
@@ -742,23 +858,47 @@ function clampBatchCount() {
 async function handleWakeEngine() {
   if (wakingEngine.value) return;
   wakingEngine.value = true;
+  wakeFeedback.tone = "";
+  wakeFeedback.text = "";
   try {
     const res = await wakeEngine(form.engine);
-    emit("toast", res?.message || (res?.ok ? "所选引擎连通正常" : "所选引擎暂未就绪"));
-    if (res?.ok) emit("refresh-engines");
+    const msg = res?.message || (res?.ok ? "所选引擎连通正常" : "所选引擎暂未就绪");
+    wakeFeedback.tone = res?.ok ? "ok" : "error";
+    wakeFeedback.text = msg;
+    emit("toast", msg);
+    if (res?.ok) emit("refresh-engines", { refresh: true });
   } catch (err) {
-    emit("toast", err?.message || "引擎连通检测失败");
+    const msg = err?.message || "引擎连通检测失败";
+    wakeFeedback.tone = "error";
+    wakeFeedback.text = msg;
+    emit("toast", msg);
   } finally {
     wakingEngine.value = false;
   }
 }
 
 async function refreshEngines() {
+  if (refreshingEngines.value) return;
   refreshingEngines.value = true;
+  wakeFeedback.tone = "";
+  wakeFeedback.text = "";
   try {
-    await novelApiFetch("/engines/refresh", { method: "POST" });
+    const res = await novelApiFetch("/engines/refresh", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      emit("toast", formatApiError(res, data, "引擎刷新失败，请稍后重试"));
+      return;
+    }
     emit("refresh-engines");
-    emit("toast", "已刷新三引擎在线状态与模型目录");
+    const list = Array.isArray(data.engines) ? data.engines : [];
+    const online = list.filter((e) => e.available !== false);
+    if (!list.length) {
+      emit("toast", "已刷新引擎目录");
+    } else if (online.length > 0) {
+      emit("toast", `三引擎已刷新：${online.map((e) => e.name || e.id).join("、")} 在线可用`);
+    } else {
+      emit("toast", props.isCloud ? "已刷新：请先在全局设置配置 DeepSeek API Key" : "已刷新：当前暂无在线引擎，请启动客户端或配置 DeepSeek");
+    }
   } catch {
     emit("toast", "引擎刷新失败，请稍后重试");
   } finally {
@@ -806,6 +946,12 @@ async function loadWritingMemory() {
 
 async function dispatchTask(override = {}) {
   if (dispatching.value || activeBookTask.value || !props.bookId) return;
+  if (!currentEngineAvailable.value) {
+    const msg = currentEngineReason.value || "当前所选引擎未就绪，请先切换可用引擎或配置 DeepSeek API Key";
+    dispatchNotice.value = msg;
+    emit("toast", msg);
+    return;
+  }
   dispatching.value = true;
   dispatchNotice.value = "";
   const wf = override.workflow || form.workflow;
@@ -880,7 +1026,7 @@ async function cancelTask(taskId) {
   }
 }
 
-watch(() => props.engines, syncEngineSelection, { immediate: true });
+watch(() => [props.engines, props.isCloud], () => syncEngineSelection(false), { immediate: true });
 
 watch(
   () => props.bookId,
@@ -1042,10 +1188,85 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   gap: 6px;
   min-width: 0;
 }
+.ai-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .ai-label {
   font-size: 12.5px;
   color: var(--text-secondary);
   font-weight: 500;
+}
+.ai-eng-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ai-eng-pill.ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+.ai-eng-pill.off {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.ai-engine-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(168, 100, 10, 0.28);
+  background: var(--status-warn-bg);
+  color: var(--text-main);
+}
+.ai-engine-alert.error {
+  border-color: rgba(197, 48, 48, 0.32);
+  background: var(--status-danger-bg);
+}
+.ai-engine-alert.ok {
+  border-color: rgba(30, 126, 76, 0.28);
+  background: var(--status-ok-bg);
+}
+.ai-engine-alert-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ai-engine-alert-copy strong {
+  font-size: 13px;
+  color: var(--status-warn);
+}
+.ai-engine-alert.error .ai-engine-alert-copy strong {
+  color: var(--status-danger);
+}
+.ai-engine-alert.ok .ai-engine-alert-copy strong {
+  color: var(--status-ok);
+}
+.ai-engine-alert-copy p {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+.ai-engine-alert-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ai-alert-btn {
+  min-height: 36px;
+  padding: 5px 11px;
+  font-size: 12.5px;
 }
 
 .ai-hook-collapse {
@@ -1408,8 +1629,40 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 }
 
 @media (max-width: 768px) {
+  /* 移动端取消内层独立滚动，随工作台单滚动容器自然展开，彻底消除小窗窥孔感 */
+  .ai-panel {
+    height: auto;
+    overflow: visible;
+    gap: 10px;
+  }
+  .ai-scroll-body {
+    flex: none;
+    overflow: visible;
+    padding-right: 0;
+    gap: 12px;
+  }
+  .ai-head {
+    gap: 8px;
+  }
+  .ai-head-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .ai-head-actions .ms-btn {
+    min-height: 40px;
+    padding: 6px 4px;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .ai-block {
+    padding: 12px;
+    gap: 10px;
+  }
   .ai-select-grid {
     grid-template-columns: 1fr;
+    gap: 10px;
   }
   .ai-wf-bar {
     display: grid;
@@ -1421,6 +1674,13 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   .ai-mtab {
     min-height: 40px;
     justify-content: center;
+  }
+  .ai-engine-alert-ops {
+    width: 100%;
+  }
+  .ai-alert-btn {
+    flex: 1 1 auto;
+    min-height: 40px;
   }
 }
 </style>

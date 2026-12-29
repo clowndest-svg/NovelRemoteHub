@@ -55,11 +55,18 @@ export function useNovelHubStore({ onChapterWritten, showToast }) {
     }
   }
 
-  async function fetchEngines() {
+  async function fetchEngines({ refresh = false } = {}) {
     try {
-      const res = await novelApiFetch("/engines");
-      if (res.ok) engines.value = (await res.json()).engines || [];
+      const res = refresh
+        ? await novelApiFetch("/engines/refresh", { method: "POST" })
+        : await novelApiFetch("/engines");
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        engines.value = Array.isArray(data.engines) ? data.engines : [];
+        return engines.value;
+      }
     } catch {}
+    return engines.value;
   }
 
   async function fetchTasks() {

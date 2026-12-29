@@ -195,9 +195,11 @@ textarea {
   cursor: pointer;
   transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
 }
-.ms-btn:hover:not(:disabled) {
-  border-color: var(--gold);
-  background: var(--bg-elevated);
+@media (hover: hover) {
+  .ms-btn:hover:not(:disabled) {
+    border-color: var(--gold);
+    background: var(--bg-elevated);
+  }
 }
 .ms-btn:active:not(:disabled) {
   transform: translateY(0.5px);
@@ -212,29 +214,35 @@ textarea {
   color: #FFFFFF;
   font-weight: 600;
 }
-.ms-btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-  color: #FFFFFF;
+@media (hover: hover) {
+  .ms-btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    color: #FFFFFF;
+  }
 }
 .ms-btn-ghost {
   background: transparent;
   border-color: transparent;
   color: var(--text-secondary);
 }
-.ms-btn-ghost:hover:not(:disabled) {
-  background: var(--bg-elevated);
-  border-color: var(--ink-border);
-  color: var(--text-main);
+@media (hover: hover) {
+  .ms-btn-ghost:hover:not(:disabled) {
+    background: var(--bg-elevated);
+    border-color: var(--ink-border);
+    color: var(--text-main);
+  }
 }
 .ms-btn-danger {
   background: var(--status-danger-bg);
   border-color: rgba(197, 48, 48, 0.35);
   color: var(--status-danger);
 }
-.ms-btn-danger:hover:not(:disabled) {
-  background: #FAD8D8;
-  border-color: var(--status-danger);
+@media (hover: hover) {
+  .ms-btn-danger:hover:not(:disabled) {
+    background: #FAD8D8;
+    border-color: var(--status-danger);
+  }
 }
 
 @media (max-width: 768px) {
@@ -405,17 +413,21 @@ textarea {
 .global-toast {
   position: fixed;
   left: 50%;
-  bottom: max(22px, env(safe-area-inset-bottom));
+  bottom: max(20px, env(safe-area-inset-bottom));
   transform: translateX(-50%);
   z-index: var(--z-toast);
-  max-width: min(92vw, 480px);
-  padding: 9px 18px;
-  border-radius: 999px;
-  background: #1F1B16;
+  width: max-content;
+  max-width: min(calc(100vw - 28px), 460px);
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: rgba(31, 27, 22, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #FBF9F5;
   font-size: 13px;
+  line-height: 1.45;
   text-align: center;
+  word-break: break-word;
+  pointer-events: none;
   box-shadow: 0 8px 24px rgba(31, 27, 22, 0.22);
 }
 .app-main {
@@ -447,8 +459,8 @@ textarea {
     display: none;
   }
   .global-toast {
-    top: calc(14px + env(safe-area-inset-top, 0px));
-    bottom: auto;
+    bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+    top: auto;
   }
 }
 @media (max-width: 480px) {
@@ -472,14 +484,16 @@ textarea {
     letter-spacing: 0.04em;
   }
   .header-right {
-    gap: 5px;
+    gap: 4px;
   }
   .status-chip {
-    padding: 7px;
+    padding: 5px;
+    border-color: transparent;
+    background: transparent;
   }
   .hdr-btn {
     min-height: 44px;
-    min-width: 44px;
-    padding: 6px 9px;
+    min-width: 40px;
+    padding: 6px 8px;
   }
 }

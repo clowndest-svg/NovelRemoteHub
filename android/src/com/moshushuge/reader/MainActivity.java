@@ -203,14 +203,17 @@ public final class MainActivity extends Activity {
                     top = sys.top;
                     right = sys.right;
                     bottom = sys.bottom;
+                    v.setPadding(left, top, right, bottom);
+                    // 消费系统安全区 insets，避免 WebView 再次注入 env(safe-area-inset-*) 导致顶栏双倍留白
+                    return WindowInsets.CONSUMED;
                 } else {
                     left = insets.getSystemWindowInsetLeft();
                     top = insets.getSystemWindowInsetTop();
                     right = insets.getSystemWindowInsetRight();
                     bottom = insets.getSystemWindowInsetBottom();
+                    v.setPadding(left, top, right, bottom);
+                    return insets.consumeSystemWindowInsets();
                 }
-                v.setPadding(left, top, right, bottom);
-                return insets;
             }
         });
         container.requestApplyInsets();

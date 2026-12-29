@@ -253,6 +253,7 @@ class NovelTaskRunner:
         data_dir: Union[str, Path],
         *,
         max_concurrent_books: int = MAX_CONCURRENT_BOOKS,
+        is_cloud: bool = False,
         on_save_task: Optional[Callable[[dict[str, Any]], None]] = None,
         on_load_tasks: Optional[Callable[[], list[dict[str, Any]]]] = None,
         on_chapter_saved: Optional[Callable[[str, str], None]] = None,
@@ -263,6 +264,7 @@ class NovelTaskRunner:
         self.books_dir = Path(books_dir).resolve()
         self.data_dir = Path(data_dir).resolve()
         self.max_concurrent_books = max(1, int(max_concurrent_books))
+        self.is_cloud = bool(is_cloud)
         self.on_save_task = on_save_task
         self.on_load_tasks = on_load_tasks
         self.on_chapter_saved = on_chapter_saved
@@ -438,13 +440,21 @@ class NovelTaskRunner:
             "interrupted_tasks": interrupted,
         }
 
+    def invalidate_engine_cache(self) -> None:
+        """立即清空三引擎探测缓存（保存全局设置或成功唤醒引擎后调用）。"""
+        self._engine_cache = {"ts": 0.0, "data": None}
+
     def discover_engines(self, force_refresh: bool = False) -> dict[str, Any]:
-        """探测本机三引擎目录（30 秒内命中缓存，支持强制刷新）。"""
+        """探测本机或云端三引擎目录（30 秒内命中缓存，支持强制刷新）。"""
         now = time.time()
         cached = self._engine_cache.get("data")
         if not force_refresh and cached and (now - float(self._engine_cache.get("ts", 0.0))) < 30.0:
             return cached
-        data = engine_facade.catalog(workspace_root=self.books_dir, config_dir=self.data_dir)
+        data = engine_facade.catalog(
+            workspace_root=self.books_dir,
+            config_dir=self.data_dir,
+            is_cloud=self.is_cloud,
+        )
         self._engine_cache = {"ts": now, "data": data}
         return data
 

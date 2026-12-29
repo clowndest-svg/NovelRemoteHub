@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 APP_NAME = "墨枢书阁"
-APP_VERSION = "3.1.0"
-APP_VERSION_CODE = 30100
-APP_RELEASE_NOTES = "v3.1.0 番茄风浅色高质感重塑、工作台全链路闭环升级，新增服务器安装包自动解析与桌面端一键在线检查/下载更新。"
+APP_VERSION = "3.1.1"
+APP_VERSION_CODE = 30101
+APP_RELEASE_NOTES = "v3.1.1 修复手机端顶栏安全区双倍留白、Toast 遮挡顶栏与工作台多标签竖向挤压；修复云端引擎唤醒报错吞信息及保存 DeepSeek 密钥后的引擎缓存延迟。"
 APK_COMPAT_VERSION = "2.5.1"
 
 DEFAULT_UPDATE_SERVER_URL = "https://scientificexploration.art/novel"

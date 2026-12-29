@@ -252,6 +252,7 @@ def get_task_runner() -> Any:
                 books_dir=str(NOVELS_DIR),
                 data_dir=str(_settings_dir()),
                 max_concurrent_books=4,
+                is_cloud=IS_CLOUD,
                 on_save_task=db.upsert_writing_task,
                 on_load_tasks=lambda: db.list_writing_tasks(limit=200),
                 on_chapter_saved=_on_chapter_saved_hook,
@@ -1995,19 +1996,39 @@ def api_novel_outline_check(book: str, count: int = 1) -> dict[str, Any]:
 @app.get("/api/novel/engines")
 async def api_novel_engines() -> dict[str, Any]:
     data = await anyio.to_thread.run_sync(get_task_runner().discover_engines, False)
-    return {"ok": True, "engines": list(data.get("engines") or []), "updated_at": float(data.get("updated_at") or time.time())}
+    return {
+        "ok": True,
+        "engines": list(data.get("engines") or []),
+        "updated_at": float(data.get("updated_at") or time.time()),
+        "is_cloud": bool(IS_CLOUD),
+    }
 
 
 @app.post("/api/novel/engines/refresh")
 async def api_novel_engines_refresh() -> dict[str, Any]:
     data = await anyio.to_thread.run_sync(get_task_runner().discover_engines, True)
-    return {"ok": True, "engines": list(data.get("engines") or []), "updated_at": float(data.get("updated_at") or time.time())}
+    return {
+        "ok": True,
+        "engines": list(data.get("engines") or []),
+        "updated_at": float(data.get("updated_at") or time.time()),
+        "is_cloud": bool(IS_CLOUD),
+    }
 
 
 @app.post("/api/novel/engines/wake")
 async def api_novel_engines_wake(req: WakeEngineReq) -> dict[str, Any]:
     """异步唤醒或探测指定 AI 创作引擎连通性。"""
     eng = novel_engines.canonical_engine(req.engine)
+
+    # 云端 Linux 环境无法拉起 Windows 桌面本地客户端，直接给出可操作提示
+    if IS_CLOUD and eng in ("antigravity", "codex"):
+        label = "Antigravity" if eng == "antigravity" else "ChatGPT（Codex）"
+        return {
+            "ok": False,
+            "engine": eng,
+            "desktop_only": True,
+            "message": f"{label} 仅支持在 Windows 桌面客户端本机运行；手机/云端请切换「DeepSeek (官方直连 API)」并在全局设置中启用并配置 API Key。",
+        }
 
     def _do_wake() -> tuple[bool, str]:
         if eng == "codex":
@@ -2024,6 +2045,8 @@ async def api_novel_engines_wake(req: WakeEngineReq) -> dict[str, Any]:
         return ok_probe, msg_probe
 
     ok, msg = await anyio.to_thread.run_sync(_do_wake)
+    if ok:
+        get_task_runner().invalidate_engine_cache()
     return {"ok": bool(ok), "engine": eng, "message": str(msg or "")}
 
 
@@ -2042,6 +2065,13 @@ def api_novel_list_tasks(book: str = "", status: str = "", limit: int = 50) -> d
 def api_novel_submit_task(req: SubmitTaskReq) -> dict[str, Any]:
     bpath, _ = _book_path(req.book_id)
     book_id = Path(bpath).name
+    resolved_eng = novel_engines.canonical_engine(req.engine)
+    if IS_CLOUD and resolved_eng in ("antigravity", "codex"):
+        label = "Antigravity" if resolved_eng == "antigravity" else "ChatGPT（Codex）"
+        raise HTTPException(
+            status_code=400,
+            detail=f"云端模式暂不支持本地桌面引擎 {label}，请先切换为「DeepSeek (官方直连 API)」并在全局设置中配置 API Key。",
+        )
     runner = get_task_runner()
     extra_data = dict(req.params or {})
     if req.target_rel_path:
@@ -2460,7 +2490,12 @@ def api_novel_save_app_settings(payload: dict[str, Any]) -> dict[str, Any]:
     merged = {**current, **payload}
     if payload.get("deepseek_api_key") == "********":
         merged["deepseek_api_key"] = current.get("deepseek_api_key", "")
-    saved = novel_manager.save_user_settings(merged, cfg_dir)
+    try:
+        saved = novel_manager.save_user_settings(merged, cfg_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # 设置变更（如开启/更新 DeepSeek API Key）后立即失效引擎探测缓存，避免 30s 延迟
+    get_task_runner().invalidate_engine_cache()
     return {"ok": True, "settings": novel_manager.public_settings(saved)}
 
 

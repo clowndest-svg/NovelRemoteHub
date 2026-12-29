@@ -103,9 +103,17 @@
               </div>
               <div class="gs-grid-2">
                 <div class="gs-field span-2">
-                  <label class="gs-label" for="gs-ds-key">DeepSeek API Key</label>
+                  <label class="gs-label" for="gs-ds-key">DeepSeek API Key（云端/手机端 AI 创作需开启并填写）</label>
                   <div class="gs-inline-group">
-                    <input id="gs-ds-key" v-model="settings.deepseek_api_key" type="password" autocomplete="off" class="ms-input" placeholder="sk-..." />
+                    <input
+                      id="gs-ds-key"
+                      v-model="settings.deepseek_api_key"
+                      type="password"
+                      autocomplete="off"
+                      class="ms-input"
+                      placeholder="sk-..."
+                      @input="onDeepSeekKeyInput"
+                    />
                     <button type="button" class="ms-btn" :disabled="testingDeepSeek" @click="testDeepSeek">
                       <Zap :size="14" aria-hidden="true" />
                       <span>{{ testingDeepSeek ? "检测中…" : "测试连通" }}</span>
@@ -231,7 +239,7 @@
               <div class="gs-sec-head">
                 <h3 class="gs-sec-title">软件版本与在线更新</h3>
                 <span class="gs-ver-pill tabular-nums">
-                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.1.0"}` }}
+                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.1.1"}` }}
                 </span>
               </div>
               <div class="gs-aw-status">
@@ -500,6 +508,29 @@ function normalizeDeepSeekModel(raw) {
   return "deepseek-flash";
 }
 
+function normalizeEffort(raw) {
+  const v = String(raw || "").trim().toLowerCase();
+  const map = {
+    高: "high",
+    中: "medium",
+    低: "low",
+    极限: "max",
+    超高: "xhigh",
+    无: "none",
+    关闭: "none"
+  };
+  if (map[v]) return map[v];
+  if (["high", "max", "medium", "low", "none", "xhigh"].includes(v)) return v;
+  return "high";
+}
+
+function onDeepSeekKeyInput() {
+  const val = String(settings.deepseek_api_key || "").trim();
+  if (val && val !== "********" && !settings.deepseek_enabled) {
+    settings.deepseek_enabled = true;
+  }
+}
+
 function promoteEngine(idx) {
   if (idx <= 0) return;
   const arr = [...settings.auto_write_engine_order];
@@ -641,6 +672,7 @@ async function loadSettings() {
     if (payload && typeof payload === "object") {
       Object.assign(settings, payload);
       settings.deepseek_default_model = normalizeDeepSeekModel(payload.deepseek_default_model);
+      settings.default_effort = normalizeEffort(payload.default_effort);
       if (!payload.theme_mode || payload.theme_mode === "dark-gold") {
         settings.theme_mode = "light-paper";
       }

@@ -98,10 +98,12 @@
         :engines="engines"
         :tasks="tasks"
         :sse-connected="sseConnected"
-        @refresh-engines="emit('refresh-engines')"
+        :is-cloud="isCloud"
+        @refresh-engines="(opts) => emit('refresh-engines', opts)"
         @refresh-tasks="emit('refresh-tasks')"
         @refresh-chapters="loadChapters"
         @open-guide="(tab) => emit('open-guide', tab)"
+        @open-settings="emit('open-settings')"
         @toast="(m) => emit('toast', m)"
       />
 
@@ -187,6 +189,7 @@ const props = defineProps({
   engines: { type: Array, default: () => [] },
   tasks: { type: Array, default: () => [] },
   sseConnected: { type: Boolean, default: false },
+  isCloud: { type: Boolean, default: false },
   directReadRelPath: { type: String, default: "" },
   directReadSeq: { type: Number, default: 0 }
 });
@@ -200,6 +203,7 @@ const emit = defineEmits([
   "refresh-tasks",
   "progress-saved",
   "open-guide",
+  "open-settings",
   "toast"
 ]);
 
@@ -777,16 +781,30 @@ defineExpose({ handleBack, flushReadingProgress, isReading, loadChapters });
 }
 
 @media (max-width: 768px) {
+  /* 移动端采用单一整页滚动容器 + 吸顶 5 标签栏，避免顶栏/概览条/子面板多层固定挤压内容区 */
   .workspace-view {
-    padding: 8px 10px 10px;
+    padding: 8px 10px max(20px, env(safe-area-inset-bottom));
     gap: 8px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+  .ws-subtabs {
+    position: sticky;
+    top: 0;
+    z-index: var(--z-sticky);
+    box-shadow: 0 2px 8px rgba(31, 27, 22, 0.06);
+  }
+  .ws-stage {
+    flex: none;
+    overflow: visible;
   }
   .ws-top {
     display: grid;
     grid-template-columns: auto 1fr;
     align-items: center;
-    gap: 8px 10px;
-    padding: 10px 12px;
+    gap: 6px 10px;
+    padding: 8px 10px;
   }
   .ws-top-left {
     display: contents;

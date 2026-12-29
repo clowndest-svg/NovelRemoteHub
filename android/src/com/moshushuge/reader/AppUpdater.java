@@ -212,15 +212,21 @@ public final class AppUpdater {
         });
     }
 
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f KB", Math.max(0L, bytes) / 1024.0);
+        }
+        return String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0));
+    }
+
     private void showUpdatePrompt(final RemoteApk remote, final boolean alreadyReady) {
         dismissDialog();
-        double mb = remote.size / (1024.0 * 1024.0);
         String body = String.format(
                 Locale.US,
-                "当前版本：v%s\n最新版本：v%s（%.2f MB）\n\n%s\n\n升级覆盖安装将完整保留设备绑定与阅读进度。",
+                "当前版本：v%s\n最新版本：v%s（%s）\n\n%s\n\n升级覆盖安装将完整保留设备绑定与阅读进度。",
                 BuildConfig.VERSION_NAME,
                 remote.version,
-                mb,
+                formatBytes(remote.size),
                 remote.notes
         );
 
@@ -326,11 +332,11 @@ public final class AppUpdater {
                                             bar.setProgress(pct);
                                             statusText.setText(String.format(
                                                     Locale.US,
-                                                    "正在下载 v%s · %d%%（%.2f / %.2f MB）",
+                                                    "正在下载 v%s · %d%%（%s / %s）",
                                                     remote.version,
                                                     pct,
-                                                    rNow / (1024.0 * 1024.0),
-                                                    remote.size / (1024.0 * 1024.0)
+                                                    formatBytes(rNow),
+                                                    formatBytes(remote.size)
                                             ));
                                         }
                                     });

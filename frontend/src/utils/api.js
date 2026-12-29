@@ -54,7 +54,10 @@ export function formatApiError(res, data, fallback = "请求失败，请稍后�
   if (data && typeof data === "object") {
     if (typeof data.detail === "string" && data.detail.trim()) return data.detail;
     if (typeof data.error === "string" && data.error.trim()) return data.error;
-    if (typeof data.message === "string" && data.message.trim() && res && !res.ok) return data.message;
+    // 兼容 HTTP 200 但业务返回 { ok: false, message: "..." } 的引擎探测/连通接口，避免吞掉真实诊断原因
+    if (typeof data.message === "string" && data.message.trim() && (data.ok === false || (res && !res.ok))) {
+      return data.message;
+    }
   }
   if (res && typeof res.status === "number" && res.status >= 400) {
     return `${fallback}（HTTP ${res.status}）`;
