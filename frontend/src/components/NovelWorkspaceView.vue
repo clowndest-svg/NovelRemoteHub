@@ -1,48 +1,60 @@
 <template>
   <div class="workspace-view">
-    <!-- 顶部清爽宣纸白单书概览条（固定不滚动） -->
+    <!-- 番茄原生单层无框顶栏（彻底消除网页多层套娃头栏，把 85% 屏高还给内容） -->
     <header class="ws-top">
       <div class="ws-top-left">
-        <button type="button" class="ms-btn ws-back-btn" @click="leaveWorkspace">
-          <ArrowLeft :size="15" aria-hidden="true" />
-          <span>返回书阁</span>
+        <button type="button" class="ws-back-btn" aria-label="返回书阁" @click="leaveWorkspace">
+          <ChevronLeft :size="22" aria-hidden="true" />
+          <span class="ws-back-label">返回书阁</span>
         </button>
 
         <div class="ws-mini-cover book-cloth" aria-hidden="true">
-          <span class="book-cloth-title font-serif-tang">{{ bookTitle }}</span>
+          <span class="book-cloth-title">{{ bookTitle }}</span>
           <img v-if="bookCoverSrc" :key="bookCoverSrc" :src="bookCoverSrc" alt="" @error="(e) => (e.currentTarget.hidden = true)" />
         </div>
 
         <div class="ws-book-copy">
           <div class="ws-book-title-row">
-            <h2 class="font-serif-tang">《{{ bookTitle }}》</h2>
+            <h2>{{ bookTitle }}</h2>
             <span class="ws-type-pill">{{ novelTypeLabel(book?.novel_type || book?.scale_type) }}</span>
           </div>
           <div class="ws-book-meta tabular-nums">
-            <span class="ws-author">{{ book?.author || "—" }}</span>
-            <span>· {{ chapters.length }} 章</span>
+            <span class="ws-author">{{ book?.author || "—" }} · </span>
+            <span>{{ chapters.length }} 章</span>
             <span>· {{ formatWordCount(book?.word_count || totalWords) }}</span>
           </div>
         </div>
       </div>
 
       <div class="ws-top-actions">
-        <button type="button" class="ms-btn" :disabled="!chapters.length" @click="resumeReading">
+        <button type="button" class="ws-read-pill" :disabled="!chapters.length" @click="resumeReading()">
           <BookOpen :size="14" aria-hidden="true" />
           <span>{{ lastReadRelPath ? "继续阅读" : "开始阅读" }}</span>
         </button>
-        <button type="button" class="ms-btn" :aria-pressed="Boolean(book?.in_bookshelf)" @click="emit('toggle-shelf', book)">
-          <Star :size="14" aria-hidden="true" :fill="book?.in_bookshelf ? 'currentColor' : 'none'" />
-          <span class="hide-sm">{{ book?.in_bookshelf ? "已在书架" : "加入书架" }}</span>
+        <button
+          type="button"
+          class="ws-icon-act"
+          :class="{ active: book?.in_bookshelf }"
+          :aria-pressed="Boolean(book?.in_bookshelf)"
+          :aria-label="book?.in_bookshelf ? '移出书架' : '加入书架'"
+          :title="book?.in_bookshelf ? '已在书架' : '加入书架'"
+          @click="emit('toggle-shelf', book)"
+        >
+          <Star :size="18" aria-hidden="true" :fill="book?.in_bookshelf ? 'currentColor' : 'none'" />
         </button>
-        <button type="button" class="ms-btn" @click="emit('edit-book', book)">
-          <Pencil :size="14" aria-hidden="true" />
-          <span class="hide-sm">资料</span>
+        <button
+          type="button"
+          class="ws-icon-act"
+          aria-label="编辑作品资料"
+          title="编辑作品资料"
+          @click="emit('edit-book', book)"
+        >
+          <Pencil :size="17" aria-hidden="true" />
         </button>
       </div>
     </header>
 
-    <!-- 5 大高内聚工作区面板切换条 -->
+    <!-- 番茄原生下划线 5-Tab 栏（无圆角框线，聚焦番茄橙短横指示器） -->
     <nav class="ws-subtabs" role="tablist" aria-label="单书工作区面板">
       <button
         v-for="tab in panels"
@@ -54,13 +66,13 @@
         :class="{ active: activePanel === tab.id }"
         @click="activePanel = tab.id"
       >
-        <component :is="tab.icon" :size="15" aria-hidden="true" />
+        <component :is="tab.icon" :size="15" class="ws-tab-ico" aria-hidden="true" />
         <span class="ws-tab-full">{{ tab.label }}</span>
         <span class="ws-tab-short">{{ tab.shortLabel }}</span>
       </button>
     </nav>
 
-    <!-- 单一子视图内容舞台（内部各自独立滚动，严禁双滚动条） -->
+    <!-- 单一子视图内容舞台 -->
     <div class="ws-stage">
       <ChapterCatalogPanel
         v-if="activePanel === 'chapters'"
@@ -130,7 +142,7 @@
       />
     </div>
 
-    <!-- 全屏纯净沉浸阅读器 -->
+    <!-- 全屏番茄沉浸阅读器 -->
     <TomatoNovelReader
       v-if="readingChapter"
       ref="readerRef"
@@ -160,9 +172,9 @@
 
 <script setup>
 import {
-  ArrowLeft,
   BookOpen,
   CheckCircle2,
+  ChevronLeft,
   ListOrdered,
   PenSquare,
   Pencil,
@@ -186,6 +198,7 @@ import WorldSettingsPanel from "./WorldSettingsPanel.vue";
 
 const props = defineProps({
   book: { type: Object, required: true },
+  initialPanel: { type: String, default: "chapters" },
   engines: { type: Array, default: () => [] },
   tasks: { type: Array, default: () => [] },
   sseConnected: { type: Boolean, default: false },
@@ -215,7 +228,8 @@ const panels = [
   { id: "publish", label: "智审发布", shortLabel: "发布", icon: CheckCircle2 }
 ];
 
-const activePanel = ref("chapters");
+const validPanelIds = new Set(panels.map((p) => p.id));
+const activePanel = ref(validPanelIds.has(props.initialPanel) ? props.initialPanel : "chapters");
 const volumes = ref([]);
 const chapters = ref([]);
 const chapterProgress = ref(Object.create(null));
@@ -341,7 +355,6 @@ function fetchChapterForReader(ch) {
   return requestChapter(novelApiFetch, bookId.value, getChapterKey(ch));
 }
 
-/** 按需拉取章节「作者有话说与互动章评」（供沉浸阅读器章末卡片展示，不增加正文请求计数） */
 async function fetchExtrasForReader(ch) {
   const relPath = getChapterKey(ch);
   if (!bookId.value || !relPath) return null;
@@ -385,7 +398,8 @@ async function openChapterInReader(ch) {
 
 async function resumeReading(explicitRelPath = "") {
   await flushReadingProgress();
-  const targetKey = explicitRelPath || lastReadRelPath.value;
+  const cleanRelPath = typeof explicitRelPath === "string" ? explicitRelPath : "";
+  const targetKey = cleanRelPath || lastReadRelPath.value;
   const target =
     chapters.value.find((c) => getChapterKey(c) === targetKey || c.filename === targetKey) || chapters.value[0];
   if (target) await openChapterInReader(target);
@@ -500,41 +514,45 @@ async function runReaderAutoFix({ chapter, content } = {}) {
       emit("toast", formatApiError(res, data, "一键修复失败"));
       return;
     }
-    const fixed = typeof data.content === "string" ? data.content : content;
-    readerRef.value?.applyChapterContent?.(targetCh.filename || relPath, fixed, data.audit ?? null);
+    if (typeof data.content === "string") {
+      readerRef.value?.applyChapterContent?.(relPath, data.content, data.audit || null);
+    }
     emit("toast", `已修复 ${data.replaced_count ?? 0} 处并保存`);
+    void loadChapters();
   } catch {
-    emit("toast", "网络异常，修复失败");
+    emit("toast", "网络异常，未能执行一键修复");
   }
 }
 
 async function deleteChapter(ch) {
-  const relPath = getChapterKey(ch);
-  if (!relPath) return;
+  if (!ch) return;
   const ok = await requestDialog({
+    mode: "confirm",
     title: "移入回收站",
-    message: `确认将「${ch.title || ch.filename || relPath}」移入 .trash 回收站？`,
-    action: "移入回收站",
+    message: `确定将《${ch.title || ch.filename}》移入回收站吗？随时可在「我的 → 回收站」中恢复。`,
+    confirmText: "移入回收站",
     danger: true
   });
   if (!ok) return;
   try {
-    const res = await novelApiFetch("/delete_chapter", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ book: bookId.value, rel_path: relPath, file: ch.filename || relPath.split("/").pop() })
-    });
+    const relPath = getChapterKey(ch);
+    const res = await novelApiFetch(
+      `/chapter?book=${encodeURIComponent(bookId.value)}&rel_path=${encodeURIComponent(relPath)}`,
+      { method: "DELETE" }
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.ok === false) {
-      emit("toast", formatApiError(res, data, "移入回收站失败"));
+      emit("toast", formatApiError(res, data, "删除章节失败"));
       return;
     }
-    if (getChapterKey(readingChapter.value) === relPath) readingChapter.value = null;
-    emit("toast", data.message || "章节已移入回收站");
+    if (readingChapter.value && getChapterKey(readingChapter.value) === relPath) {
+      readingChapter.value = null;
+    }
+    emit("toast", "章节已移入回收站");
     await loadChapters();
     emit("refresh-books");
   } catch {
-    emit("toast", "网络异常，未能移入回收站");
+    emit("toast", "网络异常，删除章节失败");
   }
 }
 
@@ -543,73 +561,66 @@ function onEditorSaved() {
   emit("refresh-books");
 }
 
-function onPublishChapterUpdated({ relPath, content, audit } = {}) {
-  if (typeof content === "string") {
-    readerRef.value?.applyChapterContent?.(relPath, content, audit);
-  }
+function onPublishChapterUpdated() {
   void loadChapters();
+  emit("refresh-books");
 }
 
-function onTaskDispatched(task) {
+function onTaskDispatched() {
   emit("refresh-tasks");
-  const wf = String(task?.workflow || "");
-  if (activePanel.value === "settings" || wf === "settings_expand" || wf === "conflict_check") {
-    return;
-  }
-  activePanel.value = "ai";
 }
 
-async function leaveWorkspace() {
-  await flushReadingProgress();
+function leaveWorkspace() {
+  void flushReadingProgress();
   emit("back-library");
 }
 
 function handleBack() {
   if (readingChapter.value) {
-    if (readerRef.value?.handleBack) return readerRef.value.handleBack();
-    readingChapter.value = null;
+    if (readerRef.value?.handleBack?.()) return true;
+    closeReader();
     return true;
   }
-  if (activePanel.value !== "chapters") {
-    activePanel.value = "chapters";
-    return true;
+  return false;
+}
+
+async function triggerDirectReadIfNeeded() {
+  if (!props.directReadSeq || props.directReadSeq === lastConsumedReadSeq) return;
+  lastConsumedReadSeq = props.directReadSeq;
+  if (!chapters.value.length) await loadChapters();
+  if (chapters.value.length) {
+    await resumeReading(props.directReadRelPath || "");
   }
-  void leaveWorkspace();
-  return true;
-}
-
-function isReading() {
-  return Boolean(readingChapter.value);
-}
-
-async function consumeDirectReadIfNeeded() {
-  const seq = Number(props.directReadSeq) || 0;
-  if (seq <= 0 || seq === lastConsumedReadSeq || !chapters.value.length) return;
-  lastConsumedReadSeq = seq;
-  await resumeReading(props.directReadRelPath);
 }
 
 watch(
+  () => props.initialPanel,
+  (next) => {
+    if (validPanelIds.has(next)) activePanel.value = next;
+  }
+);
+
+watch(
   bookId,
-  async (bid) => {
-    if (!bid) return;
-    safeStorage.set(ACTIVE_BOOK_KEY, bid);
+  async (bid, oldBid) => {
+    if (oldBid && oldBid !== bid) {
+      void flushReadingProgress();
+    }
+    openChapterSeq++;
     readingChapter.value = null;
     editorTargetChapter.value = null;
+    activePanel.value = validPanelIds.has(props.initialPanel) ? props.initialPanel : "chapters";
+    if (bid) safeStorage.set(ACTIVE_BOOK_KEY, bid);
     await loadChapters();
-    await consumeDirectReadIfNeeded();
+    await triggerDirectReadIfNeeded();
   },
   { immediate: true }
 );
 
 watch(
   () => props.directReadSeq,
-  async (seq) => {
-    if (seq === 0) {
-      lastConsumedReadSeq = 0;
-      return;
-    }
-    await consumeDirectReadIfNeeded();
+  () => {
+    void triggerDirectReadIfNeeded();
   }
 );
 
@@ -628,69 +639,85 @@ onBeforeUnmount(() => {
   chaptersReq.invalidate();
 });
 
-defineExpose({ handleBack, flushReadingProgress, isReading, loadChapters });
+defineExpose({
+  handleBack,
+  loadChapters,
+  activePanel
+});
 </script>
 
 <style scoped>
 .workspace-view {
-  display: flex;
-  flex-direction: column;
   height: 100%;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
-  padding: 12px clamp(12px, 2.5vw, 28px) 16px;
-  gap: 12px;
   background: var(--bg-deep);
 }
 
-/* 清爽宣纸白概览条 */
+/* 单层纯白原生 App 顶部导航栏 */
 .ws-top {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
-  background: var(--bg-card);
-  border: 1px solid var(--ink-border);
+  gap: 10px;
+  min-height: 52px;
+  padding: max(6px, env(safe-area-inset-top, 0px)) clamp(10px, 2.5vw, 24px) 6px;
+  background: var(--bg-panel);
 }
 .ws-top-left {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
   flex: 1;
 }
 .ws-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 36px;
+  padding: 4px 8px 4px 2px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
   flex-shrink: 0;
 }
+.ws-back-btn:hover {
+  background: var(--bg-elevated);
+}
 .ws-mini-cover {
-  width: 36px;
+  width: 30px;
   aspect-ratio: 3 / 4;
   flex-shrink: 0;
 }
 .ws-mini-cover .book-cloth-title {
-  font-size: 9px;
+  font-size: 7px;
   padding: 2px 1px;
-  border-inline-width: 1px;
 }
 .ws-book-copy {
   min-width: 0;
-  flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 .ws-book-title-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
-.ws-book-title-row h2 {
-  font-size: 17.5px;
+.ws-book-copy h2 {
+  font-size: 16px;
+  font-weight: 700;
   color: var(--text-main);
   white-space: nowrap;
   overflow: hidden;
@@ -698,82 +725,124 @@ defineExpose({ handleBack, flushReadingProgress, isReading, loadChapters });
 }
 .ws-type-pill {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: 999px;
-  background: var(--gold-soft);
-  color: var(--gold-bright);
-  border: 1px solid var(--gold-dim);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .ws-book-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-muted);
-  min-width: 0;
+  gap: 4px;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 .ws-author {
-  min-width: 0;
+  max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
 .ws-top-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
 }
+.ws-read-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 5px 13px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent-grad);
+  color: #FFFFFF;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(255, 95, 0, 0.22);
+}
+.ws-read-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ws-icon-act {
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.ws-icon-act:hover {
+  background: var(--bg-elevated);
+  color: var(--text-main);
+}
+.ws-icon-act.active {
+  color: var(--accent);
+}
 
-/* 5 大工作区 Tabs（番茄高可读激活态） */
+/* 番茄原生下划线 5-Tab 栏 */
 .ws-subtabs {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 24px;
+  padding: 0 clamp(14px, 2.5vw, 24px);
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--ink-border);
   overflow-x: auto;
   scrollbar-width: none;
-  padding: 4px;
-  border-radius: var(--radius-md);
-  background: var(--bg-panel);
-  border: 1px solid var(--ink-border);
 }
 .ws-subtabs::-webkit-scrollbar {
   display: none;
 }
 .ws-subtab {
-  flex-shrink: 0;
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 6px 14px;
-  border-radius: 7px;
-  border: 1px solid transparent;
+  justify-content: center;
+  gap: 5px;
+  min-height: 42px;
+  padding: 6px 2px 10px;
+  border: 0;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  transition: color 140ms ease;
 }
 .ws-subtab:hover {
-  background: var(--bg-elevated);
   color: var(--text-main);
 }
 .ws-subtab.active {
-  background: var(--bg-card);
-  border-color: rgba(214, 75, 50, 0.32);
-  color: var(--accent);
-  font-weight: 600;
-  box-shadow: 0 1px 4px rgba(31, 27, 22, 0.05);
+  color: var(--text-main);
+  font-weight: 700;
+}
+.ws-subtab.active::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  width: 22px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--accent);
 }
 .ws-tab-short {
   display: none;
@@ -784,128 +853,64 @@ defineExpose({ handleBack, flushReadingProgress, isReading, loadChapters });
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+  padding: 12px clamp(12px, 2.5vw, 24px) 16px;
 }
 
 @media (max-width: 768px) {
-  /* 移动端采用单一整页滚动容器 + 吸顶 5 标签栏，避免顶栏/概览条/子面板多层固定挤压内容区 */
-  .workspace-view {
-    padding: 8px 10px max(20px, env(safe-area-inset-bottom));
-    gap: 8px;
-    overflow-y: auto;
-    overflow-x: hidden;
-    -webkit-overflow-scrolling: touch;
-  }
-  .ws-subtabs {
-    position: sticky;
-    top: 0;
-    z-index: var(--z-sticky);
-    box-shadow: 0 2px 8px rgba(31, 27, 22, 0.06);
-  }
-  .ws-stage {
-    flex: none;
-    overflow: visible;
-  }
   .ws-top {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    align-items: center;
-    gap: 6px 10px;
-    padding: 8px 10px;
+    gap: 6px;
+    padding-inline: 8px 10px;
   }
-  .ws-top-left {
-    display: contents;
+  .ws-back-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
   }
   .ws-back-btn {
-    grid-row: 1;
-    grid-column: 1;
-    min-height: 38px;
-    padding: 6px 10px;
-    font-size: 13px;
+    width: 36px;
+    padding: 0;
+    justify-content: center;
   }
-  .ws-top-actions {
-    grid-row: 1;
-    grid-column: 2;
-    width: 100%;
-    justify-content: flex-end;
-    gap: 6px;
-  }
-  .ws-top-actions .ms-btn {
-    min-height: 38px;
-    padding: 6px 10px;
-    font-size: 12.5px;
-  }
-  .ws-mini-cover {
-    grid-row: 2;
-    grid-column: 1;
-    width: 34px;
-    justify-self: start;
-  }
-  .ws-book-copy {
-    grid-row: 2;
-    grid-column: 2;
-    width: 100%;
-    margin-left: -46px;
-    padding-left: 46px;
-  }
-  .ws-book-title-row h2 {
-    font-size: 16px;
-  }
+  .ws-mini-cover,
+  .ws-type-pill,
   .ws-author {
-    flex: 0 1 auto;
-  }
-  .hide-sm {
     display: none;
   }
-  .ws-subtab {
-    min-height: 44px;
-    padding: 6px 12px;
+  .ws-book-copy h2 {
+    font-size: 15.5px;
   }
-}
-
-@media (max-width: 560px) {
-  .ws-top {
-    grid-template-columns: 36px 1fr;
+  .ws-book-meta {
+    font-size: 11px;
   }
-  .ws-back-btn {
-    grid-column: 1 / span 2;
-    justify-self: start;
-  }
-  .ws-top-actions {
-    grid-row: 1;
-    grid-column: 2;
-    justify-self: end;
-    width: auto;
-  }
-  .ws-mini-cover {
-    grid-row: 2;
-    grid-column: 1;
-  }
-  .ws-book-copy {
-    grid-row: 2;
-    grid-column: 2;
-    margin-left: 0;
-    padding-left: 0;
+  .ws-read-pill {
+    min-height: 32px;
+    padding: 4px 11px;
+    font-size: 12px;
   }
   .ws-subtabs {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 2px;
-    overflow: visible;
-    padding: 3px;
+    gap: 0;
+    padding: 0 4px;
+    overflow-x: hidden;
   }
   .ws-subtab {
-    flex-direction: column;
-    justify-content: center;
-    gap: 2px;
-    min-height: 46px;
-    padding: 5px 2px;
-    font-size: 11px;
+    padding: 6px 2px 9px;
+    font-size: 13.5px;
   }
+  .ws-tab-ico,
   .ws-tab-full {
     display: none;
   }
   .ws-tab-short {
     display: inline;
+  }
+  .ws-stage {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 10px 12px max(18px, env(safe-area-inset-bottom, 0px));
   }
 }
 </style>

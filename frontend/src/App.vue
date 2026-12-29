@@ -1,122 +1,196 @@
 <template>
   <RequestDialog />
   <div class="app-shell">
-    <header class="app-header">
-      <button type="button" class="brand-btn" aria-label="返回墨枢书阁首页" @click="goLibrary">
-        <span class="brand-seal font-serif-tang" aria-hidden="true">墨</span>
-        <span class="brand-copy">
-          <strong class="font-serif-tang">墨枢书阁</strong>
-          <small class="hide-xs">纯小说阅读与 AI 创作工作台</small>
-        </span>
-      </button>
+    <!-- 桌面端原生客户端左侧导航栏（>= 900px，彻底替代网页式顶栏） -->
+    <aside class="app-rail" aria-label="主导航">
+      <div class="rail-top">
+        <button type="button" class="rail-brand" aria-label="返回墨枢书阁书架" @click="selectTab('bookshelf')">
+          <span class="brand-seal" aria-hidden="true">墨</span>
+          <span class="brand-copy">
+            <strong>墨枢书阁</strong>
+            <small>阅读与 AI 创作</small>
+          </span>
+        </button>
 
-      <div class="header-right">
+        <nav class="rail-nav" aria-label="功能分区">
+          <button
+            v-for="tab in navTabs"
+            :key="tab.id"
+            type="button"
+            class="rail-item"
+            :class="{ active: !activeBook && activeTab === tab.id }"
+            :aria-current="!activeBook && activeTab === tab.id ? 'page' : undefined"
+            @click="selectTab(tab.id)"
+          >
+            <component :is="tab.icon" :size="19" aria-hidden="true" />
+            <span>{{ tab.label }}</span>
+            <span v-if="tab.id === 'tasks' && store.activeTasksCount.value > 0" class="rail-badge tabular-nums">
+              {{ store.activeTasksCount.value }}
+            </span>
+            <span v-else-if="tab.id === 'mine' && showUpdatePill" class="rail-dot" aria-hidden="true"></span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="rail-foot">
         <button
           v-if="showUpdatePill"
           type="button"
-          class="ms-btn hdr-btn hdr-update-pill"
+          class="rail-update-btn"
           :title="updatePillTitle"
-          :aria-label="updatePillTitle"
           @click="updateDialogOpen = true"
         >
           <Download :size="15" aria-hidden="true" />
-          <span class="hide-xs">{{ updatePillLabel }}</span>
-          <span class="upd-dot" aria-hidden="true"></span>
+          <span>{{ updatePillLabel }}</span>
         </button>
-        <span
+        <div
           class="status-chip"
           :class="{ online: store.health.ok && store.health.local_db_healthy !== false }"
           :title="store.connectionLabel.value"
-          :aria-label="store.connectionLabel.value"
         >
           <span class="status-dot" aria-hidden="true"></span>
-          <span class="hide-xs">{{ store.connectionLabel.value }}</span>
-        </span>
-        <button
-          type="button"
-          class="ms-btn hdr-btn"
-          aria-label="创作 SOP 指南"
-          title="新书构思与创作全流程 SOP 指南"
-          @click="openWorkflowGuide('million')"
-        >
-          <Compass :size="15" aria-hidden="true" />
-          <span class="hide-sm">指南</span>
-        </button>
-        <button type="button" class="ms-btn hdr-btn" aria-label="AI 创作任务队列" @click="openTasksModal">
-          <Activity :size="15" aria-hidden="true" />
-          <span class="hide-xs">任务</span>
-          <span v-if="store.activeTasksCount.value > 0" class="task-badge tabular-nums">{{ store.activeTasksCount.value }}</span>
-        </button>
-        <button type="button" class="ms-btn hdr-btn" aria-label="回收站" title="回收站" @click="openGlobalDialog('trash')">
-          <Trash2 :size="15" aria-hidden="true" />
-          <span class="hide-sm">回收站</span>
-        </button>
-        <button type="button" class="ms-btn hdr-btn" aria-label="全局设置" title="全局设置" @click="openGlobalDialog('settings')">
-          <Settings :size="15" aria-hidden="true" />
-          <span class="hide-sm">设置</span>
+          <span>{{ store.connectionLabel.value }}</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 主内容与移动端底栏列 -->
+    <div class="app-content-col">
+      <div v-if="showLegacyWarning" class="legacy-alert" role="alert">
+        <AlertTriangle :size="15" aria-hidden="true" />
+        <span>{{ store.health.legacy_bridge_warning?.message || "检测到旧版写作守护进程仍在运行，建议停止旧脚本以免并发冲突。" }}</span>
+        <button type="button" class="legacy-dismiss" aria-label="忽略提示" @click="dismissedLegacyAlert = true">
+          <X :size="14" aria-hidden="true" />
         </button>
       </div>
-    </header>
 
-    <div v-if="showLegacyWarning" class="legacy-alert" role="alert">
-      <AlertTriangle :size="15" aria-hidden="true" />
-      <span>{{ store.health.legacy_bridge_warning?.message || "检测到旧版写作守护进程仍在运行，建议停止旧脚本以免并发冲突。" }}</span>
-      <button type="button" class="legacy-dismiss" aria-label="忽略提示" @click="dismissedLegacyAlert = true">
-        <X :size="14" aria-hidden="true" />
-      </button>
+      <div
+        v-if="toastMsg"
+        ref="toastRef"
+        popover="manual"
+        role="status"
+        class="global-toast"
+        :class="{ 'above-tabbar': showMobileTabbar }"
+      >
+        {{ toastMsg }}
+      </div>
+
+      <main class="app-main">
+        <section v-if="store.booting.value" class="boot-state" aria-live="polite">
+          <BookOpen :size="30" aria-hidden="true" />
+          <h2>正在开启墨枢书阁…</h2>
+        </section>
+
+        <section v-else-if="store.bootError.value" class="boot-state error" role="alert">
+          <AlertTriangle :size="30" aria-hidden="true" />
+          <h2>{{ store.bootError.value }}</h2>
+          <p>未能连接后台服务，你的阅读进度与本地草稿完好无损。</p>
+          <button type="button" class="ms-btn ms-btn-primary" @click="store.boot">重新连接</button>
+        </section>
+
+        <!-- 单书详情与创作工作台（进入时隐藏底部原生 TabBar） -->
+        <NovelWorkspaceView
+          v-else-if="activeBook"
+          ref="workspaceRef"
+          :book="activeBook"
+          :initial-panel="activeBookPanel"
+          :engines="store.engines.value"
+          :tasks="store.tasks.value"
+          :sse-connected="store.sseConnected.value"
+          :is-cloud="Boolean(store.health.is_cloud)"
+          :direct-read-rel-path="directRead.relPath"
+          :direct-read-seq="directRead.seq"
+          @back-library="goLibrary"
+          @edit-book="openEditBook"
+          @toggle-shelf="store.toggleShelf"
+          @refresh-books="refreshBooksSync"
+          @refresh-engines="(opts) => store.fetchEngines(opts)"
+          @refresh-tasks="store.fetchTasks"
+          @progress-saved="store.applyLocalProgress"
+          @open-guide="openWorkflowGuide"
+          @open-settings="(sec) => openGlobalDialog('settings', sec)"
+          @toast="showToast"
+        />
+
+        <!-- Tab 1：番茄小说原生书架 -->
+        <NovelLibraryView
+          v-else-if="activeTab === 'bookshelf'"
+          :books="store.books.value"
+          :loading="store.loadingBooks.value"
+          :error="store.booksError.value"
+          @open-workspace="openWorkspace"
+          @open-reader="openDirectReader"
+          @create-book="openCreateBook"
+          @edit-book="openEditBook"
+          @toggle-shelf="store.toggleShelf"
+          @toggle-pin="store.togglePin"
+          @refresh="refreshBooksSync"
+        />
+
+        <!-- Tab 2：番茄作家助手创作中心 -->
+        <StudioHubView
+          v-else-if="activeTab === 'studio'"
+          :books="store.books.value"
+          :engines="store.engines.value"
+          :active-tasks-count="store.activeTasksCount.value"
+          :is-cloud="Boolean(store.health.is_cloud)"
+          @open-workspace="openWorkspace"
+          @create-book="openCreateBook"
+          @open-guide="openWorkflowGuide"
+          @open-settings="(sec) => openGlobalDialog('settings', sec)"
+        />
+
+        <!-- Tab 3：AI 创作实时任务流水线 -->
+        <TaskHubView
+          v-else-if="activeTab === 'tasks'"
+          :tasks="store.tasks.value"
+          :books="store.books.value"
+          :sse-connected="store.sseConnected.value"
+          @refresh="store.fetchTasks"
+          @open-book="openWorkspace"
+          @cancel="store.cancelTask"
+          @go-studio="selectTab('studio')"
+        />
+
+        <!-- Tab 4：番茄「我的」个人中心 -->
+        <MineProfileView
+          v-else
+          :books="store.books.value"
+          :engines="store.engines.value"
+          :is-online="Boolean(store.health.ok && store.health.local_db_healthy !== false)"
+          :is-cloud="Boolean(store.health.is_cloud)"
+          :connection-label="store.connectionLabel.value"
+          :update-state="updateState"
+          @open-settings="(sec) => openGlobalDialog('settings', sec)"
+          @open-trash="openGlobalDialog('trash')"
+          @open-guide="openWorkflowGuide"
+          @open-update="openUpdateDialog"
+          @check-update="handleManualUpdateCheck"
+        />
+      </main>
+
+      <!-- 移动端番茄小说 4-Tab 原生底部导航栏（< 900px 且仅顶层 Tab 显示） -->
+      <nav v-if="showMobileTabbar" class="app-tabbar" aria-label="底部导航">
+        <button
+          v-for="tab in navTabs"
+          :key="tab.id"
+          type="button"
+          class="tabbar-item"
+          :class="{ active: activeTab === tab.id }"
+          :aria-current="activeTab === tab.id ? 'page' : undefined"
+          @click="selectTab(tab.id)"
+        >
+          <span class="tabbar-ico-wrap">
+            <component :is="tab.icon" :size="21" :stroke-width="activeTab === tab.id ? 2.3 : 1.9" aria-hidden="true" />
+            <span v-if="tab.id === 'tasks' && store.activeTasksCount.value > 0" class="tabbar-badge tabular-nums">
+              {{ store.activeTasksCount.value }}
+            </span>
+            <span v-else-if="tab.id === 'mine' && showUpdatePill" class="tabbar-dot" aria-hidden="true"></span>
+          </span>
+          <span>{{ tab.label }}</span>
+        </button>
+      </nav>
     </div>
-
-    <div v-if="toastMsg" ref="toastRef" popover="manual" role="status" class="global-toast">{{ toastMsg }}</div>
-
-    <main class="app-main">
-      <section v-if="store.booting.value" class="boot-state" aria-live="polite">
-        <BookOpen :size="30" aria-hidden="true" />
-        <h2 class="font-serif-tang">正在开启墨枢书阁…</h2>
-      </section>
-
-      <section v-else-if="store.bootError.value" class="boot-state error" role="alert">
-        <AlertTriangle :size="30" aria-hidden="true" />
-        <h2 class="font-serif-tang">{{ store.bootError.value }}</h2>
-        <p>未能连接后台服务，你的阅读进度与本地草稿完好无损。</p>
-        <button type="button" class="ms-btn ms-btn-primary" @click="store.boot">重新连接</button>
-      </section>
-
-      <NovelWorkspaceView
-        v-else-if="activeBook"
-        ref="workspaceRef"
-        :book="activeBook"
-        :engines="store.engines.value"
-        :tasks="store.tasks.value"
-        :sse-connected="store.sseConnected.value"
-        :is-cloud="Boolean(store.health.is_cloud)"
-        :direct-read-rel-path="directRead.relPath"
-        :direct-read-seq="directRead.seq"
-        @back-library="goLibrary"
-        @edit-book="openEditBook"
-        @toggle-shelf="store.toggleShelf"
-        @refresh-books="refreshBooksSync"
-        @refresh-engines="(opts) => store.fetchEngines(opts)"
-        @refresh-tasks="store.fetchTasks"
-        @progress-saved="store.applyLocalProgress"
-        @open-guide="openWorkflowGuide"
-        @open-settings="(sec) => openGlobalDialog('settings', sec)"
-        @toast="showToast"
-      />
-
-      <NovelLibraryView
-        v-else
-        :books="store.books.value"
-        :loading="store.loadingBooks.value"
-        :error="store.booksError.value"
-        @open-workspace="openWorkspace"
-        @open-reader="openDirectReader"
-        @create-book="openCreateBook"
-        @edit-book="openEditBook"
-        @toggle-shelf="store.toggleShelf"
-        @toggle-pin="store.togglePin"
-        @refresh="refreshBooksSync"
-      />
-    </main>
 
     <BookMetaDialog
       :open="metaDialog.open"
@@ -156,13 +230,6 @@
       @apply="handleApplyUpdate"
       @toggle-auto="handleToggleAutoUpdate"
     />
-    <TaskQueueDialog
-      :open="tasksDialogOpen"
-      :tasks="store.tasks.value"
-      @close="tasksDialogOpen = false"
-      @open-book="openWorkspace"
-      @cancel="store.cancelTask"
-    />
     <WorkflowGuideDialog
       :open="guideDialog.open"
       :initial-tab="guideDialog.tab"
@@ -173,14 +240,16 @@
 </template>
 
 <script setup>
-import { Activity, AlertTriangle, BookOpen, Compass, Download, Settings, Trash2, X } from "lucide-vue-next";
+import { Activity, AlertTriangle, BookOpen, Download, PenTool, User, X } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import BookMetaDialog from "./components/BookMetaDialog.vue";
 import GlobalSettingsDialog from "./components/GlobalSettingsDialog.vue";
+import MineProfileView from "./components/MineProfileView.vue";
 import NovelLibraryView from "./components/NovelLibraryView.vue";
 import NovelWorkspaceView from "./components/NovelWorkspaceView.vue";
 import RequestDialog from "./components/RequestDialog.vue";
-import TaskQueueDialog from "./components/TaskQueueDialog.vue";
+import StudioHubView from "./components/StudioHubView.vue";
+import TaskHubView from "./components/TaskHubView.vue";
 import UpdateDialog from "./components/UpdateDialog.vue";
 import WorkflowGuideDialog from "./components/WorkflowGuideDialog.vue";
 import {
@@ -195,13 +264,21 @@ import {
 import { getBookId } from "./utils/novelLibrary.js";
 import { useNovelHubStore } from "./utils/useNovelHubStore.js";
 
+const navTabs = [
+  { id: "bookshelf", label: "书架", icon: BookOpen },
+  { id: "studio", label: "创作", icon: PenTool },
+  { id: "tasks", label: "任务", icon: Activity },
+  { id: "mine", label: "我的", icon: User }
+];
+
 const toastMsg = ref("");
 const toastRef = ref(null);
 const dismissedLegacyAlert = ref(false);
+const activeTab = ref("bookshelf");
 const activeBookId = ref("");
+const activeBookPanel = ref("chapters");
 const directRead = reactive({ relPath: "", seq: 0 });
 const workspaceRef = ref(null);
-const tasksDialogOpen = ref(false);
 const updateDialogOpen = ref(false);
 const updateBusy = ref(false);
 const metaDialog = reactive({ open: false, mode: "create", book: null, initialType: "million_long" });
@@ -209,8 +286,8 @@ const globalDialog = reactive({ open: false, tab: "settings", focusSection: "" }
 const guideDialog = reactive({ open: false, tab: "million" });
 const updateState = reactive({
   status: "idle",
-  current_version: "3.1.2",
-  current_version_code: 30102,
+  current_version: "3.2.0",
+  current_version_code: 30200,
   auto_check: true,
   progress: 0,
   downloaded_bytes: 0,
@@ -258,6 +335,7 @@ const store = useNovelHubStore({
 });
 
 const activeBook = computed(() => store.books.value.find((b) => getBookId(b) === activeBookId.value) || null);
+const showMobileTabbar = computed(() => !activeBook.value && !store.booting.value && !store.bootError.value);
 const showLegacyWarning = computed(() => Boolean(store.health.legacy_bridge_warning?.detected) && !dismissedLegacyAlert.value);
 
 const showUpdatePill = computed(() => {
@@ -406,23 +484,59 @@ function refreshBooksSync() {
   });
 }
 
-function clearDirectRead() { directRead.relPath = ""; directRead.seq = 0; }
-function openWorkspace(bid) { clearDirectRead(); activeBookId.value = bid; }
-function goLibrary() { clearDirectRead(); activeBookId.value = ""; }
-function openDirectReader({ bookId, relPath = "" }) { activeBookId.value = bookId; directRead.relPath = relPath; directRead.seq++; }
+function clearDirectRead() {
+  directRead.relPath = "";
+  directRead.seq = 0;
+}
+
+function selectTab(tabId) {
+  clearDirectRead();
+  activeBookId.value = "";
+  activeTab.value = tabId;
+  if (tabId === "tasks") void store.fetchTasks();
+}
+
+function openWorkspace(payload) {
+  clearDirectRead();
+  const bid = payload && typeof payload === "object" ? String(payload.bookId || "") : String(payload || "");
+  const panel = payload && typeof payload === "object" ? String(payload.panel || "chapters") : "chapters";
+  if (!bid || !store.books.value.some((b) => getBookId(b) === bid)) {
+    if (bid) showToast("该作品已移入回收站或不存在");
+    return;
+  }
+  activeBookId.value = bid;
+  activeBookPanel.value = panel;
+}
+
+function goLibrary() {
+  clearDirectRead();
+  activeBookId.value = "";
+  activeBookPanel.value = "chapters";
+}
+
+function openDirectReader({ bookId, relPath = "" }) {
+  activeBookPanel.value = "chapters";
+  activeBookId.value = bookId;
+  directRead.relPath = relPath;
+  directRead.seq++;
+}
+
 function openCreateBook(initialType = "million_long") {
   metaDialog.mode = "create";
   metaDialog.book = null;
   metaDialog.initialType = typeof initialType === "string" && initialType ? initialType : "million_long";
   metaDialog.open = true;
 }
-function openEditBook(book) { metaDialog.mode = "edit"; metaDialog.book = book; metaDialog.open = true; }
+function openEditBook(book) {
+  metaDialog.mode = "edit";
+  metaDialog.book = book;
+  metaDialog.open = true;
+}
 function openGlobalDialog(tab, focusSection = "") {
   globalDialog.tab = tab;
   globalDialog.focusSection = typeof focusSection === "string" ? focusSection : "";
   globalDialog.open = true;
 }
-function openTasksModal() { void store.fetchTasks(); tasksDialogOpen.value = true; }
 function openWorkflowGuide(tab = "million") {
   guideDialog.tab = typeof tab === "string" && tab ? tab : "million";
   guideDialog.open = true;
@@ -431,7 +545,10 @@ function openWorkflowGuide(tab = "million") {
 async function onBookMetaSaved({ mode, bookId }) {
   metaDialog.open = false;
   await refreshBooksSync();
-  if (mode === "create" && bookId) activeBookId.value = bookId;
+  if (mode === "create" && bookId) {
+    activeBookPanel.value = "chapters";
+    activeBookId.value = bookId;
+  }
 }
 
 async function onBookDeleted({ bookId }) {
@@ -445,12 +562,23 @@ async function onTrashRestored() {
   workspaceRef.value?.loadChapters?.();
 }
 
-/** 保留 Android APK 2.5.1 原生返回键多层出栈协议 */
+/** 保留 Android APK 原生返回键多层出栈协议（弹窗 -> 阅读器 -> 单书工作台 -> 非书架 Tab -> 退出 App） */
 function handleNativeBack() {
   const openDialog = [...document.querySelectorAll("dialog[open]")].at(-1);
-  if (openDialog) { openDialog.dispatchEvent(new Event("cancel", { cancelable: true })); return true; }
+  if (openDialog) {
+    openDialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+    return true;
+  }
   if (activeBookId.value && workspaceRef.value?.handleBack?.()) return true;
-  if (activeBookId.value) { clearDirectRead(); activeBookId.value = ""; return true; }
+  if (activeBookId.value) {
+    clearDirectRead();
+    activeBookId.value = "";
+    return true;
+  }
+  if (activeTab.value !== "bookshelf") {
+    activeTab.value = "bookshelf";
+    return true;
+  }
   return false;
 }
 

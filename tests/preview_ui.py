@@ -413,13 +413,28 @@ def update_bookshelf(body: dict[str, Any]) -> dict[str, Any]:
 @app.get("/api/novel/cover")
 def cover(book: str) -> Response:
     b = STATE["books"].get(book)
-    title = escape((b["title"] if b else book)[:16])
+    title = escape((b["title"] if b else book)[:12])
+    genre = escape((b.get("genre") if b else "连载精选")[:10])
+    palettes = [
+        ("#D87250", "#A6452B", "#FFF5EE"),
+        ("#4C74AE", "#2C4C78", "#EEF4FF"),
+        ("#4E826A", "#2E5947", "#ECF9F2"),
+        ("#836895", "#563E68", "#F7F1FC"),
+        ("#C08C49", "#8E5F24", "#FFF8EB"),
+        ("#536E85", "#32495D", "#EFF5FA"),
+    ]
+    idx = sum(ord(ch) for ch in book) % len(palettes)
+    c1, c2, fg = palettes[idx]
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 480">'
-        '<rect width="360" height="480" fill="#18130F"/>'
-        '<rect x="18" y="18" width="324" height="444" rx="12" fill="none" stroke="#D8B16E" stroke-opacity="0.45" stroke-width="2"/>'
-        f'<text x="180" y="220" font-size="24" font-weight="700" fill="#F5E6C8" text-anchor="middle" font-family="serif">{title}</text>'
-        '<text x="180" y="408" font-size="11" fill="#B89F78" text-anchor="middle" letter-spacing="3">墨枢书阁 · 预览书封</text>'
+        f'<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="{c1}"/><stop offset="1" stop-color="{c2}"/></linearGradient></defs>'
+        '<rect width="360" height="480" fill="url(#bg)"/>'
+        '<rect x="0" y="0" width="22" height="480" fill="#000" fill-opacity="0.14"/>'
+        '<rect x="22" y="0" width="4" height="480" fill="#FFF" fill-opacity="0.18"/>'
+        f'<text x="48" y="88" font-size="18" font-weight="600" fill="{fg}" fill-opacity="0.82" font-family="sans-serif">{genre}</text>'
+        f'<text x="48" y="210" font-size="38" font-weight="800" fill="#FFFFFF" font-family="sans-serif">{title}</text>'
+        '<line x1="48" y1="242" x2="128" y2="242" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="4" stroke-linecap="round"/>'
+        '<text x="48" y="424" font-size="15" font-weight="600" fill="#FFFFFF" fill-opacity="0.72" font-family="sans-serif">墨枢书阁</text>'
         '</svg>'
     )
     return Response(content=svg.encode("utf-8"), media_type="image/svg+xml")

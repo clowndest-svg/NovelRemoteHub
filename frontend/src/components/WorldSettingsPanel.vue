@@ -724,10 +724,10 @@ defineExpose({ loadList, openDoc });
   flex-shrink: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 10px;
-  border: 1px solid var(--ink-border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-panel);
+  padding: 12px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--bg-card);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -766,9 +766,9 @@ defineExpose({ loadList, openDoc });
 }
 .ws-doc-btn.active {
   background: var(--accent-soft);
-  border-color: rgba(214, 75, 50, 0.28);
+  border-color: transparent;
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 700;
 }
 .ws-doc-ico {
   flex-shrink: 0;
@@ -797,8 +797,8 @@ defineExpose({ loadList, openDoc });
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--ink-border);
-  border-radius: var(--radius-lg);
+  border: 0;
+  border-radius: 16px;
   background: var(--bg-card);
   overflow: hidden;
 }

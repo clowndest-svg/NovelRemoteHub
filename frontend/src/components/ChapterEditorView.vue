@@ -975,18 +975,17 @@ defineExpose({
   overflow: hidden;
 }
 
-/* 米白护眼纸面写作区 */
+/* 番茄作家助手纯白专注写作区 */
 .ed-main-pane {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--ink-border);
-  border-radius: var(--radius-lg);
-  background: #FCFBF8;
+  border: 0;
+  border-radius: 16px;
+  background: #FFFFFF;
   overflow: hidden;
-  box-shadow: 0 2px 10px rgba(31, 27, 22, 0.03);
 }
 .ed-textarea {
   flex: 1;
@@ -1027,7 +1026,7 @@ defineExpose({
   color: var(--text-dim);
 }
 
-/* 右侧浅砂参考抽屉 */
+/* 右侧纯白参考抽屉 */
 .ed-drawer {
   width: 340px;
   flex-shrink: 0;
@@ -1035,9 +1034,9 @@ defineExpose({
   min-width: 0;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--ink-border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-panel);
+  border: 0;
+  border-radius: 16px;
+  background: var(--bg-card);
   overflow: hidden;
 }
 .ed-drawer-tabs {

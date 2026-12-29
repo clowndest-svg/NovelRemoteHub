@@ -12,7 +12,7 @@
           <div class="upd-head-copy">
             <h2 id="upd-dialog-title" class="font-serif-tang">{{ modalTitle }}</h2>
             <span class="upd-ver-line tabular-nums">
-              当前 v{{ state.current_version || "3.1.2" }}
+              当前 v{{ state.current_version || "3.2.0" }}
               <template v-if="targetPkg?.version"> → 最新 v{{ targetPkg.version }}</template>
             </span>
           </div>
@@ -135,7 +135,7 @@ const props = defineProps({
     type: Object,
     default: () => ({
       status: "idle",
-      current_version: "3.1.2",
+      current_version: "3.2.0",
       auto_check: true,
       progress: 0,
       downloaded_bytes: 0,

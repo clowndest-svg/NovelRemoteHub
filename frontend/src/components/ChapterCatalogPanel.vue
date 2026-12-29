@@ -679,13 +679,13 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 36px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-strong);
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
   background: var(--bg-card);
   color: var(--text-muted);
-  width: min(240px, 100%);
+  width: min(260px, 100%);
   transition: border-color 150ms ease;
 }
 .cat-search:focus-within {
@@ -756,17 +756,15 @@ defineExpose({
   overflow-y: auto;
   overscroll-behavior: contain;
   position: relative;
-  border: 1px solid var(--ink-border);
-  border-radius: var(--radius-md);
+  border: 0;
+  border-radius: 14px;
   background: var(--bg-card);
 }
 .cat-virtual-viewport.in-vol {
   flex: none;
   height: min(560px, 60vh);
-  border-radius: 0 0 var(--radius-md) var(--radius-md);
-  border-left: 0;
-  border-right: 0;
-  border-bottom: 0;
+  border-radius: 0 0 14px 14px;
+  border: 0;
   border-top: 1px solid var(--ink-border);
 }
 .cat-virtual-spacer {
@@ -783,17 +781,17 @@ defineExpose({
 
 .vol-section {
   flex-shrink: 0;
-  border: 1px solid var(--ink-border);
-  border-radius: var(--radius-md);
+  border: 0;
+  border-radius: 14px;
   background: var(--bg-card);
   overflow: hidden;
 }
 .vol-head {
   width: 100%;
-  min-height: 44px;
-  padding: 8px 14px;
+  min-height: 46px;
+  padding: 10px 14px;
   border: 0;
-  background: var(--bg-panel);
+  background: var(--bg-card);
   color: var(--text-main);
   display: flex;
   align-items: center;
@@ -993,6 +991,17 @@ defineExpose({
   line-height: 1.75;
 }
 
+@media (hover: hover) {
+  .cat-row-ops {
+    opacity: 0.45;
+    transition: opacity 140ms ease;
+  }
+  .cat-row:hover .cat-row-ops,
+  .cat-row:focus-within .cat-row-ops {
+    opacity: 1;
+  }
+}
+
 @media (max-width: 768px) {
   .catalog-panel {
     height: auto;
@@ -1011,25 +1020,36 @@ defineExpose({
   }
   .cat-search-group {
     width: 100%;
+    gap: 6px;
   }
   .cat-search {
     width: 100%;
-    min-height: 44px;
+    min-height: 40px;
   }
   .cat-search input {
-    font-size: 16px;
+    font-size: 15px;
   }
   .cat-clear {
-    width: 44px;
-    height: 44px;
+    width: 36px;
+    height: 36px;
   }
   .cat-action-group {
     width: 100%;
     justify-content: flex-end;
+    gap: 6px;
+  }
+  .cat-toolbar .ms-btn {
+    min-height: 34px;
+    padding: 5px 11px;
+    font-size: 12.5px;
   }
   .cat-op-btn {
-    width: 44px;
-    height: 44px;
+    width: 36px;
+    height: 36px;
+  }
+  .cat-op-btn.danger,
+  .cat-op-btn[aria-label="重命名章节"] {
+    display: none;
   }
   .cat-row-meta {
     display: none;

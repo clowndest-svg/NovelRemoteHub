@@ -122,17 +122,17 @@ def _generate_launcher_icons(res_dir: Path) -> None:
         draw = ImageDraw.Draw(img)
         pad = max(2, size // 24)
         radius = max(8, int(size * 0.22))
-        # 朱砂底色 + 纸白细内框
+        # 番茄橙底色 + 纯白细内框
         draw.rounded_rectangle(
             [pad, pad, size - pad - 1, size - pad - 1],
             radius=radius,
-            fill=(214, 75, 50, 255),
+            fill=(255, 95, 0, 255),
         )
         inner_pad = pad + max(2, size // 18)
         draw.rounded_rectangle(
             [inner_pad, inner_pad, size - inner_pad - 1, size - inner_pad - 1],
             radius=max(6, radius - max(2, size // 24)),
-            outline=(251, 249, 245, 165),
+            outline=(255, 255, 255, 175),
             width=max(1, size // 48),
         )
         glyph = "墨"
@@ -143,7 +143,7 @@ def _generate_launcher_icons(res_dir: Path) -> None:
         th = bbox[3] - bbox[1]
         tx = (size - tw) / 2 - bbox[0]
         ty = (size - th) / 2 - bbox[1] - (size * 0.02)
-        draw.text((tx, ty), glyph, font=font, fill=(251, 249, 245, 255))
+        draw.text((tx, ty), glyph, font=font, fill=(255, 255, 255, 255))
         img.save(out_dir / "ic_launcher.png", format="PNG")
 
 

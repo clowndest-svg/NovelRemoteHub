@@ -254,7 +254,7 @@
               <div class="gs-sec-head">
                 <h3 class="gs-sec-title">软件版本与在线更新</h3>
                 <span class="gs-ver-pill tabular-nums">
-                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.1.2"}` }}
+                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.2.0"}` }}
                 </span>
               </div>
               <div class="gs-aw-status">

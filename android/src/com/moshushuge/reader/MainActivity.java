@@ -36,6 +36,7 @@ public final class MainActivity extends Activity {
     private static final String HOME_URL = "https://scientificexploration.art/novel/";
     private static final int FILE_CHOOSER_REQ = 4091;
 
+    private FrameLayout rootContainer;
     private WebView webView;
     private AppUpdater updater;
     private ValueCallback<Uri[]> filePathCallback;
@@ -47,11 +48,11 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        final FrameLayout rootContainer = new FrameLayout(this);
-        rootContainer.setBackgroundColor(Color.parseColor("#FBF9F5"));
+        rootContainer = new FrameLayout(this);
+        rootContainer.setBackgroundColor(Color.parseColor("#FFFFFF"));
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#F6F4EF"));
+        webView.setBackgroundColor(Color.parseColor("#F6F7F9"));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         rootContainer.addView(
                 webView,
@@ -112,6 +113,15 @@ public final class MainActivity extends Activity {
                     return true;
                 }
                 return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                // 页面重载时复位原生桥状态，防止音量键拦截、屏幕常亮或深色状态栏残留
+                volumeTurnEnabled = false;
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                applySystemBarAppearance(false, "#FFFFFF");
             }
 
             @Override
@@ -240,16 +250,55 @@ public final class MainActivity extends Activity {
                 decor.getWindowInsetsController().setSystemBarsAppearance(mask, mask);
             }
         } else {
-            win.setStatusBarColor(Color.parseColor("#FBF9F5"));
-            win.setNavigationBarColor(Color.parseColor("#F6F4EF"));
+            applySystemBarAppearance(false, "#FFFFFF");
             if (Build.VERSION.SDK_INT >= 28) {
                 WindowManager.LayoutParams lp = win.getAttributes();
                 lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
                 win.setAttributes(lp);
             }
-            if (Build.VERSION.SDK_INT >= 23) {
-                View decor = win.getDecorView();
-                decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBarAppearance(boolean isDark, String bgHex) {
+        int parsedBg = isDark ? Color.parseColor("#141416") : Color.parseColor("#FFFFFF");
+        if (bgHex != null && bgHex.startsWith("#")) {
+            try {
+                parsedBg = Color.parseColor(bgHex);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        if (rootContainer != null) {
+            rootContainer.setBackgroundColor(parsedBg);
+        }
+        Window win = getWindow();
+        View decor = win != null ? win.getDecorView() : null;
+        if (Build.VERSION.SDK_INT >= 30 && decor != null && decor.getWindowInsetsController() != null) {
+            int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            decor.getWindowInsetsController().setSystemBarsAppearance(isDark ? 0 : mask, mask);
+        } else if (win != null) {
+            win.setStatusBarColor(parsedBg);
+            // Android 8.0+ (API 26+) 才支持浅色导航栏深色图标；API 24-25 保持深色底防白底白图标不可见
+            if (Build.VERSION.SDK_INT >= 26) {
+                win.setNavigationBarColor(parsedBg);
+            } else {
+                win.setNavigationBarColor(Color.parseColor("#1A1A1A"));
+            }
+            if (Build.VERSION.SDK_INT >= 23 && decor != null) {
+                int vis = decor.getSystemUiVisibility();
+                if (isDark) {
+                    vis &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        vis &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                } else {
+                    vis |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        vis |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                }
+                decor.setSystemUiVisibility(vis);
             }
         }
     }
@@ -280,7 +329,11 @@ public final class MainActivity extends Activity {
             updater.destroy();
         }
         if (webView != null) {
+            if (rootContainer != null) {
+                rootContainer.removeView(webView);
+            }
             webView.destroy();
+            webView = null;
         }
         super.onDestroy();
     }
@@ -298,6 +351,9 @@ public final class MainActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (volumeTurnEnabled && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            if (event != null && event.getRepeatCount() > 0) {
+                return true;
+            }
             final String dir = (keyCode == KeyEvent.KEYCODE_VOLUME_UP) ? "up" : "down";
             if (webView != null) {
                 webView.evaluateJavascript(
@@ -322,6 +378,9 @@ public final class MainActivity extends Activity {
                 new ValueCallback<String>() {
                     @Override
                     public void onReceiveValue(String value) {
+                        if (isFinishing() || isDestroyed() || webView == null) {
+                            return;
+                        }
                         if ("true".equals(value)) {
                             return;
                         }
@@ -382,6 +441,16 @@ public final class MainActivity extends Activity {
         @JavascriptInterface
         public void setVolumeTurnEnabled(boolean enabled) {
             volumeTurnEnabled = enabled;
+        }
+
+        @JavascriptInterface
+        public void setSystemBarTheme(final boolean isDark, final String bgHex) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    applySystemBarAppearance(isDark, bgHex);
+                }
+            });
         }
     }
 }

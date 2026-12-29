@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 APP_NAME = "墨枢书阁"
-APP_VERSION = "3.1.2"
-APP_VERSION_CODE = 30102
-APP_RELEASE_NOTES = "v3.1.2 修复全局设置中模型/批量/上下文等 5 项保存被旧别名覆盖的缺陷、修复弹窗打开时 Toast 被顶层遮罩遮挡问题、清除配置 DeepSeek 后的残留报错横幅，并统一 Android 11–15 安全区与软键盘适配。"
+APP_VERSION = "3.2.0"
+APP_VERSION_CODE = 30200
+APP_RELEASE_NOTES = "v3.2.0 全面复刻番茄小说 App 原生前端：升级纯白通透+正统番茄橙视觉体系、移动端 4-Tab 底部原生导航栏与桌面左栏客户端壳层、3 列拟真书墙/列表双模与底部操作菜单、单层单书顶栏与番茄橙下划线 5-Tab、AI 桌面双栏工作台，以及 Android 夜间阅读状态栏联动与续读精准定位修复。"
 APK_COMPAT_VERSION = "2.5.1"
 
 DEFAULT_UPDATE_SERVER_URL = "https://scientificexploration.art/novel"

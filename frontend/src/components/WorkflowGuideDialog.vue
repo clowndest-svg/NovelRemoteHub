@@ -364,10 +364,8 @@ watch(
 }
 .wg-tab.active,
 .wg-tab.active:hover {
-  background: var(--accent);
-  background-color: #D64B32;
-  background-image: none;
-  border-color: var(--accent);
+  background: var(--accent-grad);
+  border-color: transparent;
   color: #FFFFFF;
   opacity: 1;
   font-weight: 600;
@@ -393,7 +391,7 @@ watch(
   background: var(--status-info-bg);
 }
 .wg-banner-accent {
-  border-color: rgba(214, 75, 50, 0.28);
+  border-color: rgba(255, 95, 0, 0.22);
   background: var(--accent-soft);
 }
 .wg-banner-title {

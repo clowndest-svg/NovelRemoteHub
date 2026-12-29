@@ -1,44 +1,36 @@
-# 墨枢书阁（MoShu ShuGe）前端视觉规范（DESIGN.md）
+# 墨枢书阁（MoShu ShuGe）番茄小说 App 原生视觉规范（DESIGN.md）
 
-> 参照番茄小说网页与移动端阅读/作家后台的清爽排版、轻盈留白与微边界，确立**温润纸白 / 米灰浅色高质感主调**，兼顾桌面创作效率与移动/APK 阅览体验。
+> 完全对标 **番茄小说 App** 与 **番茄作家助手 App** 的原生客户端界面语言：纯白通透表面、极浅冷灰画布、正统番茄橙（`#FF5F00`）视觉锚点、极细发丝分割、3 列拟真书墙与移动端原生底部导航栏，彻底告别“网页套壳 / 后台表单”观感；桌面端（PyWebView）同步演进为原生左栏桌面客户端。
 
-## 1. 技术栈、视口与原生契约
-- **技术栈**：Vue `3.5.13` + Vite `6.0.3` + 原生 CSS Tokens + `lucide-vue-next` `0.460.0`（无 UI 库、无 Tailwind、禁 Emoji 图标）。
-- **视口**：桌面 `1440×900` & `1280×720`（最小 `1120×700`）；移动 H5 & Android APK 2.5.1 `375×812` & `430×932`（`viewport-fit=cover`、`env(safe-area-inset-*)`）。
-- **原生与 APK 契约**：保留 `window.__handleNativeBack`、`window.__onNativeVolumeKey`、`window.TangManGeNative`、`window.showToast`；全本/插图 ZIP 保持真实 `<a href>` HTTP GET URL，**禁 `blob:`**。
+## 1. 端型、视口与原生契约
+- **技术栈**：Vue `3.5.13` + Vite `6.0.3` + 原生 CSS Tokens + `lucide-vue-next` `0.460.0`（无重型 UI 库、无 Tailwind、禁 Emoji 图标）。
+- **基准视口**：
+  - **移动原生 App（Android WebView / H5）**：`375×812` & `430×932`（兼容 `360px` 窄屏、`viewport-fit=cover`、`100dvh`、`env(safe-area-inset-*)`）；
+  - **Windows 桌面客户端（PyWebView）**：`1440×900` & `1280×720`（最小 `1120×700`）。
+- **原生与 APK 契约**：保留 `window.__handleNativeBack`、`window.__onNativeVolumeKey`、`window.TangManGeNative` / `window.MoShuNative`（新增 `setSystemBarTheme(isDark, bgHex)` 联动阅读器日夜状态栏）、`window.showToast`；全本/插图 ZIP 与安装包下载保持真实 `<a href>` HTTP GET URL，**禁 `blob:`**。
 
-## 2. 温润纸白浅色 Tokens（`src/style.css` / `src/dialogs.css`）
-全站 `color-scheme: light`，`theme_mode` 默认 `"light-paper"`（后端兼容旧值），禁裸写魔法色或旧暗黑覆盖：
-- **表面层阶**：`--bg-deep: #F6F4EF` · `--bg-panel: #FBF9F5` · `--bg-card: #FFFFFF` · `--bg-elevated: #EFECE4` · `--dialog-surface: #FFFFFF`（`--dialog-field: #F7F5F0` / `--dialog-border: #D8D1C4` / `--dialog-mask: rgba(26, 22, 18, 0.42)`）。
-- **朱砂与书卷金**：`--accent: #D64B32` / hover `--accent-hover: #BF3B24` / soft `--accent-soft: rgba(214, 75, 50, 0.08)`；`--gold: #B8862D` / `--gold-bright: #966A1B` / `--gold-soft: rgba(184, 134, 45, 0.10)`。
-- **墨线边框**：`--ink-border: #E5E0D5` / `--border-strong: #D0C9BA`。
-- **4 级墨色字阶（AA ≥ 4.5:1）**：`--text-main: #1F1B16` / `--text-secondary: #544D44` / `--text-muted: #7C7367` / `--text-dim: #9C9386`。
-- **语义色**：`--status-ok: #1E7E4C`（`#EBF7F0`）· `--status-warn: #A8640A`（`#FDF4E6`）· `--status-danger: #C53030`（`#FDECEC`）· `--status-info: #1E649B`（`#EDF5FC`）。
-- **阅读器默认主题**：首次默认 `ivory`（`#F8F5EE`），`storageMigration.js` 与 `TomatoNovelReader.vue` 同步；保留 6 主题与日夜切换，旧偏好无损保留。
+## 2. 番茄小说原生浅色 Tokens（`src/style.css` / `src/dialogs.css`）
+全站 `color-scheme: light`，`theme_mode` 默认 `"light-paper"`（后端兼容旧值），禁裸写魔法色：
+- **通透表面层阶**：`--bg-deep: #F6F7F9`（主画布） · `--bg-panel: #FFFFFF`（导航/底栏） · `--bg-card: #FFFFFF`（无框分组白卡） · `--bg-elevated: #F2F3F5`（搜索丸/软灰按钮） · `--bg-soft-orange: #FFF5EE`（轻暖橙续读条）。
+- **番茄橙主色与辅助金**：`--accent: #FF5F00` / `--accent-hover: #E65500` / `--accent-soft: rgba(255, 95, 0, 0.08)` / `--accent-grad: linear-gradient(135deg, #FF7A18 0%, #FF5500 100%)`；辅助金 `--gold: #F59E0B` / `--gold-bright: #D97706` / `--gold-soft: rgba(245, 158, 11, 0.12)`。
+- **极细发丝分割（消灭重边框）**：`--ink-border: #EFEFF2` / `--border-strong: #E2E5EC`。
+- **4 级清晰墨色（WCAG AA ≥ 4.5:1）**：`--text-main: #1A1A1A` / `--text-secondary: #525866` / `--text-muted: #8A919F` / `--text-dim: #B2B8C2`。
+- **语义状态色**：`--status-ok: #00A854`（`#EBF9F1`）· `--status-warn: #D97706`（`#FFF6E6`）· `--status-danger: #E53935`（`#FFECEB`）· `--status-info: #165DFF`（`#EAF2FF`）。
+- **阅读器默认主题**：默认 `ivory`（`#F8F5EE`），保留 6 主题（象牙/宣纸/护眼绿/暖羊皮/淡青/深夜黑）与日夜一键切换，夜间态同步切换 Android 系统状态栏与导航栏为深色。
 
-## 3. 字体、4 级字阶与 4/8px 网格
-- **字体**：正文 `"PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif`；标题 `.font-serif-tang`（`"STZhongsong", "Songti SC", "Noto Serif SC", serif`）；数字/章号/进度开 `.tabular-nums`。
-- **4 级字阶**：主标题 `22–26px` · 区块/弹窗 `16–18px` · 正文/控件 `13–15px`（移动输入框 `>= 16px`） · 元数据 `11–12.5px`。
-- **网格与热区**：间距 `4/8/12/16/20/24/32px`，圆角 `6/10/14/18px`；触控热区移动 `>= 44×44px`（桌面 `>= 36px`）；动态文本子项设 `min-width: 0` + 省略/折行。
+## 3. 原生排版、间距与微交互
+- **无衬线原生 UI 字体**：全站控件与标题使用 `"PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif`；`.font-serif-tang` 仅用于阅读器可选书卷字体与缺省封面竖排题签；数字/章号/字数统一 `.tabular-nums`。
+- **4/8px 网格与触控热区**：间距 `4/8/12/16/20/24/32px`，圆角 `8/12/16/20px/999px`；移动端可点击热区 ≥ `44×44px`，输入框 `>= 16px` 防缩放；动态文本 Flex/Grid 子项必设 `min-width: 0`。
+- **单滚动容器与层级**：`html, body, #app` 锁高 `100dvh` + `overflow: hidden`；仅当前内容区滚动（`scroll-padding-bottom` 避让底栏），**0 双滚动条、0 横向溢出**；Z-index：`sticky 10` · `tabbar 80` · `dropdown 100` · `reader 260` · 原生 `<dialog>` Top Layer（`1000`） · `popover` Toast（`2000`）。
 
-## 4. 单滚动容器、千章性能与层级
-- **单滚动**：`html, body, #app` 锁高 `100dvh` + `overflow: hidden`，顶栏/标签栏 `flex-shrink: 0`，仅当前视图区滚动，**0 双滚动条、0 横向溢出（`scrollWidth <= clientWidth`）**。
-- **千章门禁**：书库 `24` 本/页；分卷 `v-if` 懒挂载，`> 120` 章切 `56px` 定高虚拟窗口（激活 DOM `<= 48`）。
-- **Z-index**：sticky `10` · dropdown `100` · reader `260` · 原生 `<dialog>` Top Layer（`--z-modal: 1000`） · toast `2000`。
-
-## 5. 反 AI 味与五态完备铁律
-- **禁卡片套卡片**（最多 1 层 `#FFFFFF` 轻框，内部分隔用留白、`1px` 线或 `--bg-elevated`）；**禁霓虹/蓝紫渐变、厚重黑影、呼吸动画、Emoji**。
-- **唯一主按钮**：每视口/工具栏/弹窗最多 **1 个** `.ms-btn-primary`（朱砂实心），其余用 `.ms-btn` / `.ms-btn-ghost` / `.ms-btn-danger`。
-- **五态与封面**：Loading（骨架屏）/ Empty / Error（重试）/ Normal / Overflow 完备；空值 `—`；缺省封面用浅色 `.book-cloth` 织锦（`@error` 仅 `hidden = true` 不改 `src`）。
-
-## 6. 核心页面信息架构（IA）与锚点
-- **顶栏（`App.vue`）**：宣纸白底，朱砂印章、在线状态、SOP 指南入口、任务队列徽章、回收站、设置。
-- **书库（`NovelLibraryView`）**：顶部“上次读到”横幅（单 Primary“继续阅读” + “进入工作台”）+ 筛选胶囊 + NFKC 搜索 + 排序 + 24 本/页竖封卡（`article[data-book-id]`）。
-- **工作台（`NovelWorkspaceView`）**：纸面概览条（“返回书阁”、迷你封面、字数章数）+ 5 Tabs（`.ws-subtabs`）。
-- **目录（`ChapterCatalogPanel`）**：单 Primary“新建章节” + 分卷/搜索/“最新章”；`v-if` 折叠 + `56px` 虚拟窗口（`VIRTUAL_THRESHOLD: 120`、`"虚拟窗口"`、`.cat-row`）。
-- **编辑器（`ChapterEditorView`）**：米白写作区 + 500ms 机审 `<mark>` + 右侧浅砂抽屉（角色 `{ name, detail, source }`、上章 800 字、Diff“一键回退至此版本”、采纳传 `draft_id` 与无体 `DELETE /api/novel/pending_draft`）。
-- **AI 中枢（`AiCreationPanel`）**：4 工作流 + 三联动（`wakeEngine` + `待写第 XXX 章`）+ **上章悬念钩子折叠卡** + **策略快捷胶囊** + 批量筹码（`"50 章"`）+ “一键补纲” + `.story-memory` 4 账本 + 单书锁 + SSE 终端 + 指南入口。
-- **设定大典（`WorldSettingsPanel`）**：6 分类（世界观/人物/细纲/伏笔/简介/其他）+ 纯文本预览/Markdown 编辑切换（**禁 `v-html` 与第三方 Markdown 库**）+ 单 Primary“保存设定” + 新建/扩写/冲突排查一键采纳。
-- **智审发布（`PublishAuditPanel`）**：三平台（含七猫 20 字纯标题）+ 5 类缺陷筛选 + `<mark>` 单条替换/“一键修复并保存”/“保存微调正文” + **“驳回重构修复”弹窗** + 建档复制/JSON 包/油猴指引 + `notes_only` 互动文案 + 1–4 张水墨插图与真 GET ZIP。
-- **阅读器（`TomatoNovelReader`）**：`.tnr-root` 默认 `ivory` + 6 主题日夜切换 + 仿真/平滑/连滚 + 二分分页 + TTS/自动滚屏 + 快编 + `progressEntryFor(c)` + 章末“作者有话说与互动话题”卡片（不增 `fetchChapterContent` 调用）。
-- **弹窗体系**：原生 `<dialog>`；`GlobalSettingsDialog` 对齐 `deepseek-flash`/`deepseek-v4-pro` 与“自动连更巡检看板”（`probe_reports` + `novel_reports`）；`BookMetaDialog` 按体量注提示；新增 `WorkflowGuideDialog`（3 档 SOP）。
+## 4. 番茄小说 App 原生壳层与信息架构（IA）
+- **彻底告别网页顶栏**：
+  - **移动端（`< 900px`）**：采用真实番茄小说 **4-Tab 底部毛玻璃原生导航栏**（`书架` / `创作` / `任务` / `我的`，高 `56px + env(safe-area-inset-bottom)`），进入单书详情/工作台或阅读器时自动隐藏底栏；
+  - **桌面端（`>= 900px`）**：左侧原生客户端导航栏（`书架` / `创作` / `任务` / `我的` + 底部服务在线与版本胶囊），右侧全宽主舞台。
+- **书架（`NovelLibraryView`）**：纯白顶栏 + 丸形搜索框 + 宫格/列表视图切换 + 轻盈暖橙「最近在读」续读条（单 Primary 番茄橙胶囊「继续阅读」）+ 轻下划线筛选条 + **默认 3 列拟真 3:4 书墙封面宫格**（柔和书脊立体阴影、简洁角标、书名下置、右上/右下 `···` 呼出原生底部 Action Sheet、末尾 `+ 新建小说` 虚线书格；支持一键切列表视图与 24 本/页分页）。
+- **创作（`StudioHubView`）**：番茄作家助手风格——暖橙柔光数据总览卡（作品数/总字数/总章数/活跃任务）+ 4 快捷动作 + 作品直达列表（一键进入写新章 / AI 创作 / 设定 / 发布）。
+- **任务（`TaskHubView`）**：原生 AI 创作流水线页——实时 SSE 连接态、任务进度条、终端日志、取消与跳转书籍。
+- **我的（`MineProfileView`）**：番茄「我的」个人中心——书房名片与统计卡 + 极简分组纯白列表（AI 引擎与 DeepSeek 配置 / 自动连更与全局设置 / 创作 SOP 指南 / 回收站 / 软件版本与在线更新）。
+- **单书工作台（`NovelWorkspaceView`）**：单层 `48px` 无框返回顶栏（`<` + 书名 + 番茄橙胶囊「继续阅读」+ 收藏/资料）无缝衔接 **番茄橙短下划线 5-Tab**（`目录` / `写作` / `创作` / `设定` / `发布`），彻底消除多层套娃头部。
+- **五大工作台面板与弹窗**：全部采用 `#F6F7F9` 轻画布 + 无重边框 `#FFFFFF` 分组卡片 + 番茄橙主 CTA 胶囊；移动端原生 `<dialog>` 自动贴底弹出为 **Bottom Sheet（顶部圆角 `20px` + 抓手条）**，并配置 `overscroll-behavior: contain` 阻断背景滚动穿透。
+- **反 AI 味与五态完备**：禁卡片套卡片、禁蓝紫霓虹渐变与 Emoji 图标、每视口最多 1 个 `.ms-btn-primary`；骨架屏 / 空态 / 错误重试 / 裂图兜底 / 空值 `—` 全覆盖；千章目录保持 `v-if` 折叠与 `56px` 虚拟窗口（激活 DOM `<= 48`）。

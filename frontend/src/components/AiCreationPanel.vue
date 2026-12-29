@@ -152,8 +152,22 @@
         </div>
 
         <!-- 连载/补纲：1~100 批量筹码 -->
-        <div v-if="form.workflow === 'serial' || form.workflow === 'outline'" class="ai-batch-row">
-          <span class="ai-label">批量章数（1–100）：</span>
+        <div v-if="form.workflow === 'serial' || form.workflow === 'outline'" class="ai-batch-wrap">
+          <div class="ai-batch-head">
+            <span class="ai-label">批量章数（1–100）</span>
+            <label class="ai-count-pill">
+              <input
+                v-model.number="form.count"
+                type="number"
+                min="1"
+                max="100"
+                aria-label="自定义连更章数"
+                class="ai-count-input tabular-nums"
+                @change="clampBatchCount"
+              />
+              <span>章</span>
+            </label>
+          </div>
           <div class="ai-chips">
             <button
               v-for="n in batchPresets"
@@ -166,15 +180,6 @@
               {{ n }} 章
             </button>
           </div>
-          <input
-            v-model.number="form.count"
-            type="number"
-            min="1"
-            max="100"
-            aria-label="自定义连更章数"
-            class="ms-input ai-count-input tabular-nums"
-            @change="clampBatchCount"
-          />
         </div>
 
         <!-- 精修模式：目标章节选择 -->
@@ -279,9 +284,9 @@
               <small class="tabular-nums">{{ memoryTabCount(mt.id) }}</small>
             </button>
           </div>
-          <button type="button" class="ms-btn" :disabled="loadingMemory" @click="loadWritingMemory">
+          <button type="button" class="ms-btn ai-mem-refresh" :disabled="loadingMemory" aria-label="刷新记忆" title="刷新记忆" @click="loadWritingMemory">
             <RefreshCw :size="13" aria-hidden="true" />
-            <span>刷新记忆</span>
+            <span class="ai-mem-refresh-txt">刷新</span>
           </button>
         </div>
 
@@ -1089,13 +1094,13 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 .ai-next-badge {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   background: var(--accent-soft);
-  border: 1px solid rgba(214, 75, 50, 0.28);
+  border: 0;
   color: var(--accent);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 700;
 }
 .ai-sub {
   margin-top: 2px;
@@ -1133,10 +1138,21 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 14px;
   padding-right: 4px;
+}
+@media (min-width: 1120px) {
+  .ai-scroll-body {
+    grid-template-columns: minmax(0, 1.32fr) minmax(320px, 0.92fr);
+    align-items: start;
+    gap: 16px;
+  }
+  .ai-scroll-body > .ai-block:first-child {
+    grid-row: span 2;
+  }
 }
 
 .ai-block {
@@ -1144,8 +1160,8 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   flex-direction: column;
   gap: 12px;
   padding: 16px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--ink-border);
+  border-radius: 16px;
+  border: 0;
   background: var(--bg-card);
 }
 .ai-block-head {
@@ -1163,25 +1179,26 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 }
 .ai-wf-btn {
   min-height: 36px;
-  padding: 5px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--ink-border);
-  background: var(--bg-panel);
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--bg-elevated);
   color: var(--text-secondary);
   font: inherit;
   font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
-  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 .ai-wf-btn:hover {
-  border-color: var(--border-strong);
+  background: #E7E9EE;
   color: var(--text-main);
 }
 .ai-wf-btn.active {
   background: var(--accent-soft);
-  border-color: rgba(214, 75, 50, 0.42);
+  border-color: rgba(255, 95, 0, 0.28);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .ai-select-grid {
@@ -1228,18 +1245,16 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid rgba(168, 100, 10, 0.28);
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 0;
   background: var(--status-warn-bg);
   color: var(--text-main);
 }
 .ai-engine-alert.error {
-  border-color: rgba(197, 48, 48, 0.32);
   background: var(--status-danger-bg);
 }
 .ai-engine-alert.ok {
-  border-color: rgba(30, 126, 76, 0.28);
   background: var(--status-ok-bg);
 }
 .ai-engine-alert-copy {
@@ -1277,9 +1292,9 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 }
 
 .ai-hook-collapse {
-  border-radius: var(--radius-md);
-  border: 1px solid var(--ink-border);
-  background: var(--bg-panel);
+  border-radius: 12px;
+  border: 0;
+  background: var(--bg-elevated);
   overflow: hidden;
 }
 .ai-hook-toggle {
@@ -1332,7 +1347,40 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   color: var(--text-muted);
 }
 
-.ai-batch-row,
+.ai-batch-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ai-batch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ai-count-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.ai-count-input {
+  width: 48px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 700;
+  text-align: center;
+}
 .ai-strategy-row {
   display: flex;
   align-items: center;
@@ -1346,25 +1394,24 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 }
 .ai-chip {
   min-height: 32px;
-  padding: 4px 11px;
+  padding: 4px 12px;
   border-radius: 999px;
-  border: 1px solid var(--ink-border);
-  background: var(--bg-panel);
+  border: 0;
+  background: var(--bg-elevated);
   color: var(--text-secondary);
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
-  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 .ai-chip:hover {
-  border-color: var(--gold);
+  background: #E7E9EE;
   color: var(--text-main);
 }
 .ai-chip.active {
-  background: var(--gold-soft);
-  border-color: var(--gold);
-  color: var(--gold-bright);
-  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
 }
 .ai-count-input {
   width: 84px;
@@ -1377,9 +1424,9 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--bg-panel);
-  border: 1px solid var(--ink-border);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 0;
 }
 .ai-outline-head {
   display: flex;
@@ -1426,7 +1473,15 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 .ai-mem-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+.ai-mem-refresh {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+  flex-shrink: 0;
 }
 .ai-mtab {
   display: inline-flex;
@@ -1455,9 +1510,9 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 }
 .ai-mem-item {
   padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-panel);
-  border: 1px solid var(--ink-border);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 0;
   font-size: 12.5px;
   line-height: 1.55;
   min-width: 0;
@@ -1555,9 +1610,9 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
 }
 .ai-task-card {
   padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--bg-panel);
-  border: 1px solid var(--ink-border);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;

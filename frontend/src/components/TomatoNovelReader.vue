@@ -230,7 +230,7 @@
             <PenSquare :size="14" aria-hidden="true" />
             <span class="hide-xs">双栏写作</span>
           </button>
-          <button type="button" class="tnr-hud-btn" title="页内快捷编辑" @click.stop="enterEditMode">
+          <button type="button" class="tnr-hud-btn tnr-hud-quick-edit" title="页内快捷编辑" @click.stop="enterEditMode">
             <Pencil :size="14" aria-hidden="true" />
             <span class="hide-xs">快编</span>
           </button>
@@ -2245,13 +2245,29 @@ function onRootKeyDown(e) {
   }
 }
 
+function readerThemeBarHex(themeId) {
+  return (
+    {
+      ivory: "#F8F5EE",
+      sepia: "#EFE4CE",
+      jade: "#CCE0CD",
+      warm: "#F2DEBE",
+      ink: "#D7E4E7",
+      obsidian: "#141416"
+    }[themeId] || "#F8F5EE"
+  );
+}
+
 function syncNativeHardware() {
   try {
-    const nat = window.TangManGeNative;
+    const nat = window.MoShuNative || window.TangManGeNative;
     if (!nat) return;
-    nat.setVolumeKeyIntercept?.(Boolean(prefs.volumeKeyTurn && !editingChapter.value));
+    const volOn = Boolean(prefs.volumeKeyTurn && !editingChapter.value);
+    nat.setVolumeTurnEnabled?.(volOn);
+    nat.setVolumeKeyIntercept?.(volOn);
     nat.setKeepScreenOn?.(Boolean(prefs.keepScreenOn));
     nat.setImmersiveMode?.(true);
+    nat.setSystemBarTheme?.(prefs.theme === "obsidian", readerThemeBarHex(prefs.theme));
     if (prefs.brightness < 100) {
       nat.setScreenBrightness?.(Math.max(0.15, prefs.brightness / 100));
     } else {
@@ -2362,11 +2378,13 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onRootKeyDown);
   if (window.__onNativeVolumeKey) delete window.__onNativeVolumeKey;
   try {
-    const nat = window.TangManGeNative;
+    const nat = window.MoShuNative || window.TangManGeNative;
     if (nat) {
+      nat.setVolumeTurnEnabled?.(false);
       nat.setVolumeKeyIntercept?.(false);
       nat.setKeepScreenOn?.(false);
       nat.setImmersiveMode?.(false);
+      nat.setSystemBarTheme?.(false, "#FFFFFF");
       nat.setScreenBrightness?.(-1);
     }
   } catch {}
@@ -2378,19 +2396,19 @@ onBeforeUnmount(() => {
 .tnr-root {
   --tnr-bg: #ebe7de;
   --tnr-paper: #f8f5ee;
-  --tnr-text: #24211c;
-  --tnr-muted: #787268;
-  --tnr-accent: #d64b32;
-  --tnr-gold: #966a1b;
-  --tnr-border: #e5e0d5;
-  --tnr-hud-bg: rgba(251, 249, 245, 0.96);
-  --tnr-hud-text: #1f1b16;
-  --tnr-hud-sub: #7c7367;
+  --tnr-text: #1f1f1f;
+  --tnr-muted: #827c72;
+  --tnr-accent: #ff5f00;
+  --tnr-gold: #d97706;
+  --tnr-border: rgba(0, 0, 0, 0.06);
+  --tnr-hud-bg: rgba(255, 255, 255, 0.96);
+  --tnr-hud-text: #1a1a1a;
+  --tnr-hud-sub: #8a919f;
   --tnr-sheet-bg: #ffffff;
-  --tnr-card-bg: #f7f4ed;
-  --tnr-chip-bg: #f1ede4;
-  --tnr-chip-border: #d8d1c4;
-  --tnr-active-bg: rgba(214, 75, 50, 0.1);
+  --tnr-card-bg: #f6f7f9;
+  --tnr-chip-bg: #f2f3f5;
+  --tnr-chip-border: transparent;
+  --tnr-active-bg: rgba(255, 95, 0, 0.1);
 
   position: fixed;
   inset: 0;
@@ -2427,9 +2445,9 @@ onBeforeUnmount(() => {
 .tnr-root.theme-ivory {
   --tnr-bg: #ebe7de;
   --tnr-paper: #f8f5ee;
-  --tnr-text: #24211c;
-  --tnr-muted: #787268;
-  --tnr-accent: #d64b32;
+  --tnr-text: #1f1f1f;
+  --tnr-muted: #827c72;
+  --tnr-accent: #ff5f00;
 }
 .tnr-root.theme-warm {
   --tnr-bg: #e7cfac;
@@ -2452,21 +2470,21 @@ onBeforeUnmount(() => {
   --tnr-card-bg: #e8f0f2;
 }
 .tnr-root.theme-obsidian {
-  --tnr-bg: #171411;
-  --tnr-paper: #171411;
-  --tnr-text: #c9beab;
-  --tnr-muted: #8a7e6c;
-  --tnr-accent: #d8b16e;
-  --tnr-gold: #f5dda9;
-  --tnr-border: rgba(216, 177, 110, 0.24);
-  --tnr-hud-bg: rgba(22, 18, 14, 0.95);
-  --tnr-hud-text: #f4ebd9;
-  --tnr-hud-sub: #a9987d;
-  --tnr-sheet-bg: #1c1814;
-  --tnr-card-bg: rgba(255, 255, 255, 0.04);
-  --tnr-chip-bg: rgba(255, 255, 255, 0.06);
-  --tnr-chip-border: rgba(216, 177, 110, 0.3);
-  --tnr-active-bg: rgba(216, 177, 110, 0.16);
+  --tnr-bg: #141416;
+  --tnr-paper: #141416;
+  --tnr-text: #c8c8cc;
+  --tnr-muted: #7c7c84;
+  --tnr-accent: #ff7a18;
+  --tnr-gold: #f5b95b;
+  --tnr-border: rgba(255, 255, 255, 0.08);
+  --tnr-hud-bg: rgba(20, 20, 22, 0.96);
+  --tnr-hud-text: #f3f3f5;
+  --tnr-hud-sub: #8f9099;
+  --tnr-sheet-bg: #1c1c1f;
+  --tnr-card-bg: rgba(255, 255, 255, 0.05);
+  --tnr-chip-bg: rgba(255, 255, 255, 0.08);
+  --tnr-chip-border: transparent;
+  --tnr-active-bg: rgba(255, 122, 24, 0.18);
 }
 
 .tnr-root.font-sans {
@@ -2511,7 +2529,7 @@ onBeforeUnmount(() => {
   inset: 0;
   display: flex;
   flex-direction: column;
-  padding: calc(44px + env(safe-area-inset-top, 0px)) 20px calc(34px + env(safe-area-inset-bottom, 0px));
+  padding: calc(66px + env(safe-area-inset-top, 0px)) 20px calc(34px + env(safe-area-inset-bottom, 0px));
   background: var(--tnr-paper);
   overflow: hidden;
 }
@@ -2617,16 +2635,26 @@ onBeforeUnmount(() => {
 
 /* 章末「作者有话说与互动话题」卡片 */
 .tnr-author-note-card {
+  position: relative;
   margin-top: 22px;
-  padding: 14px 16px;
+  padding: 14px 16px 14px 18px;
   border-radius: 12px;
   background: var(--tnr-card-bg);
-  border: 1px solid var(--tnr-border);
-  border-left: 4px solid var(--tnr-accent);
+  border: 0;
   font-size: 13.5px;
   line-height: 1.75;
   color: var(--tnr-text);
   user-select: text;
+}
+.tnr-author-note-card::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3.5px;
+  border-radius: 999px;
+  background: var(--tnr-accent);
 }
 .tnr-author-note-head {
   font-size: 13.5px;
@@ -2844,37 +2872,33 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 10px;
+  min-height: 34px;
+  padding: 5px 9px;
   border-radius: 999px;
-  border: 1px solid var(--tnr-chip-border);
-  background: var(--tnr-chip-bg);
+  border: 0;
+  background: transparent;
   color: var(--tnr-hud-text);
-  font-size: 12px;
+  font-size: 12.5px;
   white-space: nowrap;
   flex-shrink: 0;
 }
-.tnr-hud-btn.gold {
-  background: var(--tnr-accent);
-  color: #ffffff;
-  border-color: transparent;
-  font-weight: 700;
+.tnr-hud-btn:hover {
+  background: var(--tnr-chip-bg);
 }
-.tnr-root.theme-obsidian .tnr-hud-btn.gold {
-  background: linear-gradient(135deg, #f3d8a0, #c49245);
-  color: #1a1209;
+.tnr-hud-btn.gold {
+  background: var(--tnr-active-bg);
+  color: var(--tnr-accent);
+  font-weight: 600;
 }
 .tnr-hud-btn.accent {
-  background: var(--tnr-active-bg);
-  border-color: var(--tnr-accent);
-  color: var(--tnr-accent);
+  background: transparent;
+  color: var(--tnr-hud-text);
 }
 .tnr-hud-btn.danger {
-  color: #c53030;
-  border-color: rgba(197, 48, 48, 0.35);
+  color: var(--tnr-hud-sub);
 }
-.tnr-root.theme-obsidian .tnr-hud-btn.danger {
-  color: #fca5a5;
-  border-color: rgba(239, 68, 68, 0.38);
+.tnr-hud-btn.danger:hover {
+  color: #e53935;
 }
 
 .tnr-bottom-hud {
@@ -3247,7 +3271,7 @@ onBeforeUnmount(() => {
 .tnr-live-float {
   position: fixed;
   right: 16px;
-  bottom: 44px;
+  bottom: calc(44px + env(safe-area-inset-bottom, 0px));
   z-index: 268;
   display: flex;
   align-items: center;
@@ -3318,6 +3342,10 @@ onBeforeUnmount(() => {
 
 @media (max-width: 480px) {
   .hide-xs {
+    display: none;
+  }
+  .tnr-hud-quick-edit,
+  .tnr-hud-btn.danger {
     display: none;
   }
 }

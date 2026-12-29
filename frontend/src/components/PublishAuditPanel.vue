@@ -1163,15 +1163,15 @@ defineExpose({
   display: inline-flex;
   gap: 4px;
   padding: 3px;
-  border-radius: 9px;
-  background: var(--bg-panel);
-  border: 1px solid var(--ink-border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 0;
 }
 .pub-pf-btn {
-  min-height: 30px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  border: 1px solid transparent;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 0;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
@@ -1180,9 +1180,8 @@ defineExpose({
 }
 .pub-pf-btn.active {
   background: var(--accent-soft);
-  border-color: rgba(214, 75, 50, 0.35);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 700;
 }
 .pub-link-btn {
   text-decoration: none;
@@ -1202,8 +1201,8 @@ defineExpose({
   flex-direction: column;
   gap: 12px;
   padding: 16px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--ink-border);
+  border-radius: 16px;
+  border: 0;
   background: var(--bg-card);
 }
 .pub-block-head {
@@ -1442,10 +1441,10 @@ defineExpose({
 .pub-mark {
   cursor: pointer;
   padding: 0 3px;
-  border-radius: 3px;
-  background: #FBE6B2;
-  color: #5E3A00;
-  border-bottom: 1.5px solid #B8862D;
+  border-radius: 4px;
+  background: #FEF3C7;
+  color: #78350F;
+  border-bottom: 1.5px solid #D97706;
 }
 .pub-mark.danger,
 .pub-mark.error,
