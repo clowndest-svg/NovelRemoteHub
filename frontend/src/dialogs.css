@@ -1,55 +1,91 @@
 :root {
-  --dialog-surface: #211a15;
-  --dialog-field: #17120f;
-  --dialog-border: #6a5540;
-  --dialog-text: #f5e8d6;
-  --dialog-muted: #c6b7a4;
-  --dialog-accent: #efcb8a;
-  --dialog-mask: rgb(9 7 6 / 74%);
-  --dialog-shadow: 0 24px 64px rgb(0 0 0 / 52%);
+  --dialog-surface: #FFFFFF;
+  --dialog-field: #F7F5F0;
+  --dialog-border: #D8D1C4;
+  --dialog-text: #1F1B16;
+  --dialog-muted: #7C7367;
+  --dialog-accent: #D64B32;
+  --dialog-mask: rgba(26, 22, 18, 0.42);
+  --dialog-shadow: 0 18px 48px rgba(31, 27, 22, 0.14);
 }
 
 .tm-dialog,
-:is(.modal-backdrop, .nh-modal-mask, .chooser-backdrop) > :is(.modal-card, .nh-modal-box, .chooser-modal) {
+.ms-dialog {
   box-sizing: border-box;
-  max-height: min(86vh, 760px);
-  max-height: min(86dvh, 760px);
+  margin: auto;
+  width: min(520px, calc(100% - 24px));
+  max-height: min(86vh, 780px);
+  max-height: min(86dvh, 780px);
+  padding: 0;
   background: var(--dialog-surface);
   color: var(--dialog-text);
   border: 1px solid var(--dialog-border);
-  border-radius: 20px;
+  border-radius: 16px;
   box-shadow: var(--dialog-shadow);
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-color: var(--dialog-border) transparent;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  color-scheme: light;
 }
-:is(.modal-backdrop, .nh-modal-mask, .chooser-backdrop):is(.modal-backdrop, .nh-modal-mask, .chooser-backdrop) {
+.ms-dialog.wide {
+  width: min(760px, calc(100% - 24px));
+}
+.tm-dialog::backdrop,
+.ms-dialog::backdrop {
   background: var(--dialog-mask);
-  backdrop-filter: blur(4px);
-  box-sizing: border-box;
-  padding: 16px;
-}
-:is(.modal-backdrop, .nh-modal-mask, .chooser-backdrop) > :is(.modal-card, .nh-modal-box, .chooser-modal) {
-  padding: clamp(16px, 4vw, 24px);
-  min-width: 0;
+  backdrop-filter: blur(3px);
 }
 
-.tm-dialog {
-  width: min(480px, calc(100% - 32px));
-  padding: 0;
-  color-scheme: dark;
-}
-.tm-dialog::backdrop {
-  background: var(--dialog-mask);
-  backdrop-filter: blur(4px);
+.tm-dialog-content,
+.ms-dialog-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: min(86vh, 780px);
+  max-height: min(86dvh, 780px);
+  min-width: 0;
 }
 .tm-dialog-content {
   padding: clamp(16px, 4vw, 24px);
-  display: grid;
   gap: 14px;
-  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
+.ms-dialog-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  background: var(--bg-panel, #FBF9F5);
+  border-bottom: 1px solid var(--ink-border, #E5E0D5);
+}
+.ms-dialog-head h2 {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-main, #1F1B16);
+  margin: 0;
+}
+.ms-dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ms-dialog-foot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--ink-border, #E5E0D5);
+  background: var(--bg-panel, #FBF9F5);
+}
+
 .tm-dialog-header {
   display: flex;
   align-items: center;
@@ -59,47 +95,74 @@
 .tm-dialog-header h2 {
   font: inherit;
   font-weight: 700;
-  font-size: 19px;
+  font-size: 17px;
+  color: var(--dialog-text);
   margin: 0;
 }
 .tm-dialog-message,
 .tm-choice-empty {
   margin: 0;
   line-height: 1.6;
-  color: var(--dialog-muted);
+  font-size: 13.5px;
+  color: var(--text-secondary, #544D44);
 }
 .tm-dialog-close {
   display: grid;
-  flex: 0 0 44px;
-  height: 44px;
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
   place-items: center;
-  background: var(--dialog-field);
+  background: var(--bg-card, #FFFFFF);
   color: var(--dialog-muted);
   border: 1px solid var(--dialog-border);
-  border-radius: 12px;
+  border-radius: 9px;
   cursor: pointer;
+  transition: border-color 150ms ease, color 150ms ease, background-color 150ms ease;
+}
+.tm-dialog-close:hover {
+  border-color: var(--dialog-accent);
+  color: var(--dialog-text);
+  background: var(--dialog-field);
 }
 .tm-choice-trigger,
-.tm-dialog-input {
+.tm-dialog-input,
+.ms-input,
+.ms-textarea {
   box-sizing: border-box;
   min-width: 0;
   width: 100%;
   padding: 9px 12px;
-  min-height: 44px;
+  min-height: 40px;
   background: var(--dialog-field);
   border: 1px solid var(--dialog-border);
-  border-radius: 12px;
+  border-radius: 10px;
   color: var(--dialog-text);
   font: inherit;
   font-size: 14px;
+  transition: border-color 150ms ease, background-color 150ms ease;
 }
-.tm-dialog-input { font-size: 16px; }
+.tm-choice-trigger:focus-visible,
+.tm-dialog-input:focus-visible,
+.ms-input:focus-visible,
+.ms-textarea:focus-visible {
+  background: #FFFFFF;
+  border-color: var(--dialog-accent);
+}
+.ms-textarea {
+  min-height: 84px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.tm-dialog-input {
+  font-size: 15px;
+}
 .tm-choice-trigger {
   display: inline-flex;
   text-align: left;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  background: var(--bg-card, #FFFFFF);
   cursor: pointer;
 }
 .tm-choice-trigger span {
@@ -107,10 +170,16 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.tm-choice-trigger svg { flex-shrink: 0; color: var(--dialog-accent); }
+.tm-choice-trigger svg {
+  flex-shrink: 0;
+  color: var(--dialog-muted);
+}
+.tm-choice-trigger:hover:not(:disabled) {
+  border-color: var(--gold, #B8862D);
+}
 .tm-choice-list {
   display: grid;
-  gap: 7px;
+  gap: 6px;
   max-height: min(53vh, 420px);
   max-height: min(53dvh, 420px);
   overflow: auto;
@@ -122,71 +191,108 @@
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  min-height: 46px;
+  min-height: 44px;
   padding: 10px 12px;
   background: var(--dialog-field);
-  border: 1px solid transparent;
-  border-radius: 12px;
+  border: 1px solid var(--ink-border, #E5E0D5);
+  border-radius: 10px;
   color: var(--dialog-text);
   text-align: left;
   font: inherit;
   cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
 }
 .tm-choice-option strong,
-.tm-choice-option small { display: block; }
-.tm-choice-option strong { font-size: 14px; }
-.tm-choice-option small { margin-top: 4px; color: var(--dialog-muted); }
-.tm-choice-option svg { flex-shrink: 0; color: var(--dialog-accent); }
-.tm-choice-option[aria-pressed="true"] { border-color: #a58350; background: #392b1c; }
-.tm-choice-option:hover:not(:disabled), .tm-dialog-close:hover { border-color: var(--dialog-accent); }
-.tm-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-
-.tm-action,
-:is(.modal-card, .nh-modal-box, .chooser-modal) :is(.btn-gold, .btn-secondary, .btn-confirm, .btn-cancel, .nh-icon-pill, .manage-btn, .chooser-close) {
+.tm-choice-option small {
+  display: block;
+}
+.tm-choice-option strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.tm-choice-option small {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--dialog-muted);
+}
+.tm-choice-option svg {
+  flex-shrink: 0;
+  color: var(--dialog-accent);
+}
+.tm-choice-option[aria-pressed="true"] {
+  border-color: var(--dialog-accent);
+  background: rgba(214, 75, 50, 0.08);
+}
+.tm-choice-option[aria-pressed="true"] strong {
+  color: var(--dialog-accent);
+}
+.tm-choice-option:hover:not(:disabled) {
+  border-color: var(--gold, #B8862D);
+}
+.tm-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.tm-action {
   box-sizing: border-box;
-  min-height: 42px;
+  min-height: 38px;
   border: 1px solid var(--dialog-border);
-  padding: 8px 14px;
-  border-radius: 11px;
-  background: var(--dialog-field);
+  padding: 8px 16px;
+  border-radius: 10px;
+  background: var(--bg-card, #FFFFFF);
   color: var(--dialog-text);
   font: inherit;
   font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
 }
-.tm-action:not(.secondary),
-:is(.modal-card, .nh-modal-box, .chooser-modal) :is(.btn-gold, .btn-confirm, .nh-icon-pill.gold) {
+.tm-action.secondary:hover:not(:disabled) {
+  background: var(--bg-elevated, #EFECE4);
+}
+.tm-action:not(.secondary) {
   background: var(--dialog-accent);
-  color: #271a0e;
+  color: #FFFFFF;
   border-color: var(--dialog-accent);
-  font-weight: 700;
+  font-weight: 600;
 }
-.tm-action.danger,
-:is(.nh-modal-box, .chooser-modal) :is(.nh-icon-pill.danger, .manage-btn.danger) {
-  background: #452520;
-  color: #ffd0c7;
-  border-color: #925148;
+.tm-action:not(.secondary):hover:not(:disabled) {
+  background: var(--accent-hover, #BF3B24);
+  border-color: var(--accent-hover, #BF3B24);
 }
-:is(.tm-dialog, .modal-card, .nh-modal-box, .chooser-modal, .tm-choice-trigger) :focus-visible,
-.tm-choice-trigger:focus-visible { outline: 2px solid var(--dialog-accent); outline-offset: 2px; }
-:is(.tm-dialog button, .tm-choice-trigger):disabled { opacity: .54; cursor: default; }
-:is(.modal-actions, .modal-btns, .nh-modal-actions) { flex-wrap: wrap; }
-.chooser-modal .chooser-close { padding: 8px 12px; flex-shrink: 0; }
-.nh-book-select-row .tm-choice-trigger { width: auto; flex: 1 1 180px; max-width: 100%; }
-.reader-topbar .tm-choice-trigger { width: auto; max-width: min(270px, 45vw); }
+.tm-action.danger {
+  background: var(--status-danger, #C53030);
+  color: #FFFFFF;
+  border-color: var(--status-danger, #C53030);
+}
+.tm-action.danger:hover:not(:disabled) {
+  background: #A82323;
+  border-color: #A82323;
+}
 .tnr-toc-drawer,
 .tnr-audit-drawer,
-.motion-drawer,
 .tnr-sheet {
   border-color: var(--dialog-border);
   box-shadow: var(--dialog-shadow);
 }
-.motion-drawer.motion-drawer { background: var(--dialog-surface); color: var(--dialog-text); }
-.nh-lightbox-img { max-width: 100%; max-height: 86dvh; object-fit: contain; }
-.tm-lightbox-close { position: absolute; top: 16px; right: 16px; width: 44px; font-size: 24px; }
 
-@media (max-width: 600px) {
-  .tm-choice-dialog { margin: auto auto max(12px, env(safe-area-inset-bottom)); }
-  :is(.modal-backdrop, .nh-modal-mask, .chooser-backdrop) > :is(.modal-card, .nh-modal-box, .chooser-modal) { width: 100%; }
-  .nh-book-select-row .tm-choice-trigger { flex-basis: 150px; }
+@media (max-width: 768px) {
+  .tm-dialog-close {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+  }
+  .tm-choice-trigger,
+  .tm-dialog-input,
+  .ms-input,
+  .ms-textarea,
+  .tm-action {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .tm-choice-dialog {
+    margin: auto auto max(12px, env(safe-area-inset-bottom));
+  }
 }

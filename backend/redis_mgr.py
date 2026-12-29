@@ -1,3 +1,4 @@
+"""Redis / 内存带 TTL 缓存管理器（桌面端默认纯内存降级，云端支持连接本机 Redis）。"""
 from collections import OrderedDict
 import ctypes
 import json
@@ -16,7 +17,7 @@ MAX_MEM_KEYS = 2048
 
 
 def _attach_kill_on_close_job(pid: int) -> Optional[int]:
-    """Bind a child process on Windows to a Job Object with KILL_ON_JOB_CLOSE."""
+    """在 Windows 下将子进程绑定至 Job Object，父进程退出时自动终止子进程。"""
     if os.name != "nt":
         return None
     try:
@@ -26,9 +27,11 @@ def _attach_kill_on_close_job(pid: int) -> Optional[int]:
             return None
 
         class IO_COUNTERS(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
-                                                       "OtherOperationCount", "ReadTransferCount",
-                                                       "WriteTransferCount", "OtherTransferCount")]
+            _fields_ = [(n, ctypes.c_uint64) for n in (
+                "ReadOperationCount", "WriteOperationCount",
+                "OtherOperationCount", "ReadTransferCount",
+                "WriteTransferCount", "OtherTransferCount",
+            )]
 
         class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
             _fields_ = [
@@ -88,9 +91,7 @@ class RedisManager:
         self._client: Optional[redis.Redis] = None
         self._proc: Optional[subprocess.Popen] = None
         self._job_handle: Optional[int] = None
-        # Memory fallback stores key -> (expires_at_monotonic_or_None, raw_json_str)
         self._mem_fallback: OrderedDict[str, tuple[Optional[float], str]] = OrderedDict()
-        # Separate counter store for rate limits in memory mode: key -> (expires_at, count)
         self._rate_counters: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self._lock = threading.RLock()
         self.mode = "memory"
@@ -115,10 +116,11 @@ class RedisManager:
             self._rate_counters.popitem(last=False)
 
     def ensure_started(self) -> str:
-        # Desktop defaults to memory mode unless COMIC_HUB_REDIS=1 is explicitly enabled.
-        enabled = os.environ.get("COMIC_HUB_REDIS", "1" if (IS_CLOUD or USE_REDIS) else "0").strip().lower() in (
-            "1", "true", "yes", "on"
-        )
+        raw_flag = os.environ.get("NOVEL_HUB_REDIS", os.environ.get("COMIC_HUB_REDIS", ""))
+        if raw_flag.strip() != "":
+            enabled = raw_flag.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            enabled = bool(IS_CLOUD or USE_REDIS)
         if not IS_CLOUD and not enabled:
             self._client = None
             self.mode = "memory"
@@ -137,7 +139,7 @@ class RedisManager:
                         "--dir",
                         str(REDIS_DATA_DIR),
                         "--dbfilename",
-                        "tangmange.rdb",
+                        "moshu.rdb",
                     ],
                     cwd=str(REDIS_DATA_DIR),
                     stdout=subprocess.DEVNULL,
@@ -234,7 +236,6 @@ class RedisManager:
                 self._mem_fallback.pop(k, None)
 
     def rate_limit_get(self, key: str) -> tuple[int, int]:
-        """Return (current_count, ttl_seconds_remaining) without incrementing."""
         if self.mode == "redis" and self._client is not None:
             try:
                 pipe = self._client.pipeline()
@@ -256,7 +257,6 @@ class RedisManager:
             return cnt, max(1, int(exp - now + 0.999))
 
     def rate_limit_hit(self, key: str, window_seconds: int) -> tuple[int, int]:
-        """Increment a rate-limit counter and return (new_count, ttl_seconds_remaining)."""
         win = max(1, int(window_seconds))
         if self.mode == "redis" and self._client is not None:
             try:

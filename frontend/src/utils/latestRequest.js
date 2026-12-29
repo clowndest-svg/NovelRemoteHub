@@ -1,4 +1,5 @@
-// Concurrency guard for switchable panels: cancels superseded requests and rejects stale writes.
+// 并发面板切换防竞态控制器 & 阅读进度去抖合并上报队列
+
 export function createLatestRequest({ onLoadingChange } = {}) {
   let seq = 0;
   let activeController = null;
@@ -11,7 +12,9 @@ export function createLatestRequest({ onLoadingChange } = {}) {
   function start() {
     const id = ++seq;
     if (activeController) {
-      try { activeController.abort(); } catch {}
+      try {
+        activeController.abort();
+      } catch {}
     }
     const controller = new AbortController();
     activeController = controller;
@@ -36,7 +39,9 @@ export function createLatestRequest({ onLoadingChange } = {}) {
   function invalidate() {
     ++seq;
     if (activeController) {
-      try { activeController.abort(); } catch {}
+      try {
+        activeController.abort();
+      } catch {}
       activeController = null;
     }
     activeId = 0;
@@ -65,12 +70,14 @@ export function createLatestRequest({ onLoadingChange } = {}) {
   };
 }
 
-// Coalesced, debounced novel reading progress reporter with explicit boolean flush result.
+/**
+ * 去抖合并阅读进度队列（统一上报至 /api/novel/progress，兼容 rel_path 与 chapter_file）
+ */
 export function createNovelProgressQueue({
   request,
+  endpoint = "/progress",
   onSaved,
   onStatus,
-  onAuthRequired,
   debounceMs = 350
 } = {}) {
   const pending = new Map();
@@ -90,20 +97,14 @@ export function createNovelProgressQueue({
     try {
       while (!disposed && pending.size > 0) {
         const [key, position] = pending.entries().next().value;
-        const res = await request("/api/novels/progress", {
+        const res = await request(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(position),
           keepalive
         });
         if (!res || !res.ok) {
-          const status = res?.status ?? 0;
-          if (status === 401) {
-            onStatus?.("auth", status);
-            onAuthRequired?.();
-          } else {
-            onStatus?.("unsynced", status);
-          }
+          onStatus?.("unsynced", res?.status ?? 0);
           return false;
         }
         if (pending.get(key) === position) {
@@ -132,13 +133,19 @@ export function createNovelProgressQueue({
   }
 
   function enqueue(position) {
-    if (disposed || !position?.book_id || !position?.chapter_file) return;
-    const dedupSig = JSON.stringify(position);
+    const chapterKey = position?.rel_path || position?.chapter_file || "";
+    if (disposed || !position?.book_id || !chapterKey) return;
+    const payload = {
+      ...position,
+      rel_path: position.rel_path || chapterKey,
+      chapter_file: position.chapter_file || chapterKey
+    };
+    const dedupSig = JSON.stringify(payload);
     if (dedupSig === lastKey && pending.size === 0) return;
     lastKey = dedupSig;
-    const slotKey = `${position.book_id}::${position.chapter_file}`;
+    const slotKey = `${payload.book_id}::${payload.rel_path}`;
     pending.delete(slotKey);
-    pending.set(slotKey, { ...position });
+    pending.set(slotKey, payload);
     clearDebounce();
     if (debounceMs <= 0) {
       void flush({ keepalive: true });

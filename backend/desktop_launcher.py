@@ -1,3 +1,4 @@
+"""墨枢书阁 Windows 桌面启动器（PyWebView2 + 本地 FastAPI 固定端口优先）。"""
 import ctypes
 import logging
 from logging.handlers import RotatingFileHandler
@@ -11,11 +12,13 @@ import time
 import traceback
 from typing import Optional
 
-# Import config first so TEMP / TMP / WEBVIEW2_USER_DATA_FOLDER redirect to D: before anything loads
-from backend.config import APP_ROOT, DATA_DIR, WEBVIEW_DATA_DIR  # noqa: E402
+# 先导入 config，确保 TEMP / TMP / WEBVIEW2_USER_DATA_FOLDER 重定向到本地数据盘
+from backend.config import APP_NAME, DATA_DIR, WEBVIEW_DATA_DIR  # noqa: E402
 
-WINDOW_TITLE = "唐漫阁 · 国风动态漫画与AI创作工坊"
-SINGLE_INSTANCE_MUTEX_NAME = "Local\\TangManGe.Desktop.v1"
+WINDOW_TITLE = APP_NAME
+SINGLE_INSTANCE_MUTEX_NAME = "Local\\MoShuShuGe.Desktop.v1"
+PREFERRED_PORT = 18666
+FALLBACK_PORT_END = 18670
 _MUTEX_HANDLE: Optional[int] = None
 
 
@@ -47,7 +50,7 @@ def _is_pid_running(pid: int) -> bool:
 
 
 def prepare_webview_profile(base_dir: Path = WEBVIEW_DATA_DIR) -> str:
-    """Use a fixed persistent WebView2 profile folder; migrate latest dead legacy profile_<pid> once."""
+    """使用固定持久化 WebView2 目录；首次以复制方式安全迁移最新历史 profile_<pid> 后清理无用旧目录。"""
     base_dir.mkdir(parents=True, exist_ok=True)
     fixed_dir = base_dir / "profile"
     legacy_dead: list[tuple[int, Path]] = []
@@ -73,24 +76,31 @@ def prepare_webview_profile(base_dir: Path = WEBVIEW_DATA_DIR) -> str:
     legacy_dead.sort(key=lambda item: item[0], reverse=True)
     migrated = False
     if not fixed_dir.exists() and legacy_dead:
+        staging_dir = base_dir / f".profile_migrating_{os.getpid()}"
         for _, candidate in legacy_dead:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
             try:
-                candidate.replace(fixed_dir)
+                # 先完整复制到临时暂存目录，再原子替换，杜绝半途失败损毁原缓存
+                shutil.copytree(candidate, staging_dir)
+                staging_dir.replace(fixed_dir)
                 migrated = True
                 break
             except OSError:
+                shutil.rmtree(staging_dir, ignore_errors=True)
                 continue
 
-    for _, dead_dir in legacy_dead:
-        if dead_dir.exists() and dead_dir != fixed_dir:
-            shutil.rmtree(dead_dir, ignore_errors=True)
+    if fixed_dir.exists() or migrated:
+        for _, dead_dir in legacy_dead:
+            if dead_dir.exists() and dead_dir != fixed_dir:
+                shutil.rmtree(dead_dir, ignore_errors=True)
 
     fixed_dir.mkdir(parents=True, exist_ok=True)
     return str(fixed_dir)
 
 
 def _acquire_single_instance_mutex() -> bool:
-    """Ensure only one desktop instance runs; if another exists, bring it to foreground and return False."""
+    """确保桌面端单实例运行；若已有实例运行则唤醒原窗口并退出。"""
     global _MUTEX_HANDLE
     if os.name != "nt":
         return True
@@ -131,10 +141,10 @@ def _release_single_instance_mutex() -> None:
 
 
 class _RotatingStream:
-    """File-like wrapper backed by RotatingFileHandler for PyInstaller --windowed stdout/stderr."""
+    """PyInstaller --windowed 模式下的滚动文件日志流，避免 stdout/stderr 为 None 报错。"""
 
     def __init__(self, log_path: Path, max_bytes: int = 5 * 1024 * 1024, backup_count: int = 3) -> None:
-        self._logger = logging.getLogger("tangmange.desktop.stdio")
+        self._logger = logging.getLogger("moshu.desktop.stdio")
         self._logger.setLevel(logging.INFO)
         self._logger.propagate = False
         if not self._logger.handlers:
@@ -181,7 +191,8 @@ def _show_error_dialog(title: str, message: str) -> None:
             pass
 
 
-def find_free_port(preferred: int = 18666, fallback_end: int = 18670) -> int:
+def find_free_port(preferred: int = PREFERRED_PORT, fallback_end: int = FALLBACK_PORT_END) -> int:
+    """优先固定端口 18666（冲突时顺序尝试 18667-18670，全占用再回退动态端口）。"""
     for port in range(preferred, max(preferred, fallback_end) + 1):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
@@ -220,10 +231,10 @@ def main() -> None:
 
         import uvicorn  # noqa: E402
         import webview  # noqa: E402
-        from backend.app import app  # noqa: E402
+        from backend.app import app, get_desktop_updater  # noqa: E402
         from backend.redis_mgr import redis_mgr  # noqa: E402
 
-        port = find_free_port(18666, 18670)
+        port = find_free_port(PREFERRED_PORT, FALLBACK_PORT_END)
         config = uvicorn.Config(
             app,
             host="127.0.0.1",
@@ -234,14 +245,14 @@ def main() -> None:
         )
         server = uvicorn.Server(config)
 
-        server_thread = threading.Thread(target=server.run, daemon=False, name="tangmange-uvicorn")
+        server_thread = threading.Thread(target=server.run, daemon=False, name="moshu-uvicorn")
         server_thread.start()
 
         if not wait_for_server(port, server_thread, timeout=15.0):
             msg = f"本地服务在 127.0.0.1:{port} 启动失败或超时，请查看日志：{DATA_DIR / 'crash.log'}"
             with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
                 f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
-            _show_error_dialog("唐漫阁启动失败", msg)
+            _show_error_dialog(f"{APP_NAME}启动失败", msg)
             server.should_exit = True
             server_thread.join(timeout=5.0)
             redis_mgr.shutdown()
@@ -253,12 +264,21 @@ def main() -> None:
             width=1420,
             height=880,
             min_size=(1120, 700),
-            background_color="#12100E",
-            text_select=False,
+            background_color="#F6F4EF",
+            text_select=True,
         )
 
-        def on_closed():
+        def on_closed() -> None:
             server.should_exit = True
+
+        def request_graceful_shutdown() -> None:
+            server.should_exit = True
+            try:
+                window.destroy()
+            except Exception:
+                pass
+
+        get_desktop_updater().set_shutdown_hook(request_graceful_shutdown)
 
         window.events.closed += on_closed
         try:
@@ -273,7 +293,7 @@ def main() -> None:
         err_text = traceback.format_exc()
         with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
             f.write(err_text + "\n")
-        _show_error_dialog("唐漫阁运行异常", f"程序启动或运行发生错误，详情已写入：{DATA_DIR / 'crash.log'}")
+        _show_error_dialog(f"{APP_NAME}运行异常", f"程序启动或运行发生错误，详情已写入：{DATA_DIR / 'crash.log'}")
         if server is not None:
             server.should_exit = True
         if server_thread is not None and server_thread.is_alive():

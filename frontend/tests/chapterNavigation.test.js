@@ -5,6 +5,7 @@ import { createSSRApp } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import { parse, compileScript } from 'vue/compiler-sfc';
 import { requestChapter } from '../src/utils/chapterContent.js';
+import { compileComponent, createMemoryStorage, flushPromises, mountComponent } from './_testHelpers.js';
 
 // Exercise the actual reader's setup and event handlers without a browser, network,
 // mounted prefetches, or persistent storage. Only page measurements are synthetic.
@@ -364,4 +365,150 @@ test('Pointer capture 与翻页 rAF 竞态防护：pointerup 后自动派发的 
   await reader.onPagedPointerUp({ pointerId: 8, button: 0, clientX: 200, clientY: 200, currentTarget: target });
   reader.onPagedLostPointerCapture();
   assert.equal(reader.showHud.value, true);
+});
+
+test('纯净阅读器：支持从阅读器直达双栏写作台（open-editor）且不依赖 isAdmin/漫改', async t => {
+  const { reader, events } = await setupReader(t, async () => ok('body text'));
+  reader.openInDualEditor();
+  assert.equal(events.at(-1)[0], 'open-editor');
+  assert.equal(events.at(-1)[1].filename, 'a.md');
+});
+
+test('阅读器默认浅色主题 ivory（无损保留已保存旧偏好）与跨卷目录 progressEntryFor(c)', async t => {
+  const ls = createMemoryStorage();
+  const prevLS = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: ls });
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    querySelector: () => null,
+    createElement: () => ({ className: '', textContent: '' })
+  };
+  const hadETQS = Object.prototype.hasOwnProperty.call(EventTarget.prototype, 'querySelector');
+  const prevETQS = EventTarget.prototype.querySelector;
+  if (!hadETQS) EventTarget.prototype.querySelector = () => null;
+  const FullReader = await compileComponent('components/TomatoNovelReader.vue');
+  const chapters = [
+    { rel_path: '第一卷/01.md', filename: '01.md', title: '第一卷 第一章', volume: '第一卷' },
+    { rel_path: '第二卷/01.md', filename: '01.md', title: '第二卷 第一章', volume: '第二卷' }
+  ];
+
+  // 1. 首次无本地存储偏好默认主题为 ivory，且目录抽屉通过 progressEntryFor(c) 精确匹配跨卷 rel_path 进度
+  const view1 = mountComponent(t, FullReader, {
+    bookId: 'cross_vol',
+    bookTitle: '跨卷长篇',
+    chapters,
+    currentChapter: chapters[0],
+    initialContent: '正文内容',
+    chapterProgress: {
+      '第二卷/01.md': { read_percent: 66, char_offset: 120 }
+    },
+    fetchChapterContent: async () => ({ content: '正文内容' })
+  });
+  await flushPromises();
+
+  const rootDiv = view1.byClass('tnr-root')[0];
+  assert.ok(String(rootDiv.props.class || '').includes('theme-ivory'));
+  await view1.click('目录');
+  assert.match(view1.fullText(), /已读 66%/);
+
+  // 2. 若本地已保存旧偏好（如 obsidian），必须无损保留
+  ls.setItem('tangmange_novel_reader_prefs_v1', JSON.stringify({ theme: 'obsidian' }));
+  const view2 = mountComponent(t, FullReader, {
+    bookId: 'cross_vol',
+    bookTitle: '跨卷长篇',
+    chapters,
+    currentChapter: chapters[0],
+    initialContent: '正文内容',
+    chapterProgress: {},
+    fetchChapterContent: async () => ({ content: '正文内容' })
+  });
+  await flushPromises();
+  const rootDiv2 = view2.byClass('tnr-root')[0];
+  assert.ok(String(rootDiv2.props.class || '').includes('theme-obsidian'));
+
+  t.after(() => {
+    if (prevLS) Object.defineProperty(globalThis, 'localStorage', prevLS);
+    else delete globalThis.localStorage;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (!hadETQS) delete EventTarget.prototype.querySelector;
+    else EventTarget.prototype.querySelector = prevETQS;
+  });
+});
+
+test('章末「作者有话说与互动话题」：解析正文分隔、过滤过期 notes_stale 且不增加 fetchChapterContent 调用次数', async t => {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    querySelector: () => null,
+    createElement: () => ({ className: '', textContent: '' })
+  };
+  const hadETQS = Object.prototype.hasOwnProperty.call(EventTarget.prototype, 'querySelector');
+  const prevETQS = EventTarget.prototype.querySelector;
+  if (!hadETQS) EventTarget.prototype.querySelector = () => null;
+
+  const FullReader = await compileComponent('components/TomatoNovelReader.vue');
+  let contentFetches = 0;
+  let extrasFetches = 0;
+  const chapters = [
+    { rel_path: '第一卷/01.md', filename: '01.md', title: '第一章', volume: '第一卷' },
+    { rel_path: '第一卷/02.md', filename: '02.md', title: '第二章', volume: '第一卷' }
+  ];
+
+  // 仅预加载相邻章一次，不因 extras 额外调用 fetchChapterContent
+  const view = mountComponent(t, FullReader, {
+    bookId: 'fox',
+    bookTitle: '长安狐缘',
+    chapters,
+    currentChapter: chapters[0],
+    initialContent: '第一段正文。\n\n【作者有话说】\n感谢诸位道友追读！',
+    chapterProgress: {},
+    fetchChapterContent: async (ch) => {
+      contentFetches++;
+      return { content: ch.filename === '02.md' ? '第二章正文。' : '第一段正文。\n\n【作者有话说】\n感谢诸位道友追读！' };
+    },
+    fetchChapterExtras: async (ch) => {
+      extrasFetches++;
+      if (ch.filename === '01.md') {
+        // 过期 notes_stale 必须被过滤，回退展示正文解析的作者有话说
+        return { author_note: '过期旧感言不应展示', chapter_comments: ['过期章评'], notes_stale: true };
+      }
+      return { author_note: '第二章新鲜感言', chapter_comments: ['你最看好哪位角色？'], notes_stale: false };
+    }
+  });
+  await flushPromises();
+
+  // 第 1 章：正文模式（连滚）或分页末页均展示解析出的作者有话说，绝不展示过期 notes_stale 文案
+  await view.click('设置');
+  await view.click('上下平滑');
+  await flushPromises();
+  const text1 = view.fullText();
+  assert.match(text1, /作者有话说与互动话题/);
+  assert.match(text1, /感谢诸位道友追读/);
+  assert.doesNotMatch(text1, /过期旧感言不应展示/);
+  assert.equal(contentFetches, 1, 'preload only once for chapter 02, extras must not trigger extra content fetches');
+  assert.ok(extrasFetches >= 1);
+
+  // 切换到第 2 章：非过期 extras 正常展示作者有话说与互动话题
+  await view.click('目录');
+  await view.click('第二章');
+  await flushPromises();
+  const text2 = view.fullText();
+  assert.match(text2, /第二章新鲜感言/);
+  assert.match(text2, /你最看好哪位角色/);
+  assert.equal(contentFetches, 1, 'chapter 02 was already preloaded; switching to it must not re-fetch');
+
+  t.after(() => {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (!hadETQS) delete EventTarget.prototype.querySelector;
+    else EventTarget.prototype.querySelector = prevETQS;
+  });
 });

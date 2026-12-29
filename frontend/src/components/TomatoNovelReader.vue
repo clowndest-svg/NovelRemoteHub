@@ -13,10 +13,14 @@
     <!-- Editing Mode -->
     <div v-if="editingChapter" class="tnr-editor-shell">
       <header class="tnr-editor-bar">
-        <button class="tnr-hud-btn" @click="handleBack">‹ 返回阅读</button>
+        <button type="button" class="tnr-hud-btn" @click="handleBack">
+          <ChevronLeft :size="15" aria-hidden="true" />
+          <span>返回阅读</span>
+        </button>
         <div class="tnr-editor-title">{{ activeChapterTitle }}</div>
-        <button class="tnr-hud-btn gold" :disabled="savingChapter || localSavingEdit" @click="handleSaveEdit">
-          {{ savingChapter || localSavingEdit ? "保存中..." : "💾 保存正文" }}
+        <button type="button" class="tnr-hud-btn gold" :disabled="savingChapter || localSavingEdit" @click="handleSaveEdit">
+          <Save :size="14" aria-hidden="true" />
+          <span>{{ savingChapter || localSavingEdit ? "保存中…" : "保存正文" }}</span>
         </button>
       </header>
       <textarea v-model="draftContent" class="tnr-editor-textarea" placeholder="编辑章节正文..."></textarea>
@@ -48,7 +52,7 @@
               <span class="tnr-micro-chap">{{ underlayChapterTitle }}</span>
               <span class="tnr-micro-mode">{{ pageModeShortLabel }}</span>
             </div>
-            <div class="tnr-page-content" :style="contentTypographyStyle">
+            <div class="tnr-page-content" :class="{ 'has-note-card': underlayInteraction }" :style="contentTypographyStyle">
               <h2 v-if="underlayPage.isFirstPage" class="tnr-chap-heading font-serif-tang">
                 {{ underlayChapterTitle }}
               </h2>
@@ -60,6 +64,13 @@
               >
                 {{ chunk.text }}
               </p>
+              <aside v-if="underlayInteraction" class="tnr-author-note-card">
+                <div class="tnr-author-note-head">作者有话说与互动话题</div>
+                <p v-if="underlayInteraction.authorNote" class="tnr-author-note-body">{{ underlayInteraction.authorNote }}</p>
+                <ul v-if="underlayInteraction.comments.length" class="tnr-author-comments">
+                  <li v-for="(cm, cIdx) in underlayInteraction.comments" :key="cIdx">{{ cm }}</li>
+                </ul>
+              </aside>
             </div>
             <div class="tnr-micro-bottom">
               <span>{{ underlayPageLabel }}</span>
@@ -81,7 +92,7 @@
               <span class="tnr-micro-chap">{{ topSheetChapterTitle }}</span>
               <span class="tnr-micro-mode">{{ pageModeShortLabel }}</span>
             </div>
-            <div ref="viewportContentRef" class="tnr-page-content" :style="contentTypographyStyle">
+            <div ref="viewportContentRef" class="tnr-page-content" :class="{ 'has-note-card': topSheetInteraction }" :style="contentTypographyStyle">
               <h2 v-if="topSheetPage.isFirstPage" class="tnr-chap-heading font-serif-tang">
                 {{ topSheetChapterTitle }}
               </h2>
@@ -93,6 +104,13 @@
               >
                 {{ chunk.text }}
               </p>
+              <aside v-if="topSheetInteraction" class="tnr-author-note-card">
+                <div class="tnr-author-note-head">作者有话说与互动话题</div>
+                <p v-if="topSheetInteraction.authorNote" class="tnr-author-note-body">{{ topSheetInteraction.authorNote }}</p>
+                <ul v-if="topSheetInteraction.comments.length" class="tnr-author-comments">
+                  <li v-for="(cm, cIdx) in topSheetInteraction.comments" :key="cIdx">{{ cm }}</li>
+                </ul>
+              </aside>
             </div>
             <div class="tnr-micro-bottom">
               <span>{{ topSheetPageLabel }}</span>
@@ -160,6 +178,15 @@
             >
               {{ para }}
             </p>
+            <aside v-if="chapterEndInteraction(item.chapter)" class="tnr-author-note-card">
+              <div class="tnr-author-note-head">作者有话说与互动话题</div>
+              <p v-if="chapterEndInteraction(item.chapter).authorNote" class="tnr-author-note-body">
+                {{ chapterEndInteraction(item.chapter).authorNote }}
+              </p>
+              <ul v-if="chapterEndInteraction(item.chapter).comments.length" class="tnr-author-comments">
+                <li v-for="(cm, cIdx) in chapterEndInteraction(item.chapter).comments" :key="cIdx">{{ cm }}</li>
+              </ul>
+            </aside>
           </article>
 
           <!-- Auto-load Next Chapter Footer -->
@@ -195,29 +222,29 @@
 
         <div class="tnr-hud-actions">
           <button
-            v-if="chapterComicLink"
+            type="button"
             class="tnr-hud-btn accent"
-            title="跳转到对应动态漫"
-            @click.stop="emit('open-comic', activeChapter)"
+            title="在双栏写作台打开本章"
+            @click.stop="openInDualEditor"
           >
-            <Film :size="14" />
-            <span>动态漫</span>
+            <PenSquare :size="14" aria-hidden="true" />
+            <span class="hide-xs">双栏写作</span>
           </button>
-          <button v-if="isAdmin" class="tnr-hud-btn" title="编辑本章" @click.stop="enterEditMode">
-            <Pencil :size="14" />
-            <span class="hide-xs">编辑</span>
+          <button type="button" class="tnr-hud-btn" title="页内快捷编辑" @click.stop="enterEditMode">
+            <Pencil :size="14" aria-hidden="true" />
+            <span class="hide-xs">快编</span>
           </button>
-          <button v-if="isAdmin" class="tnr-hud-btn gold" title="番茄智能审校" @click.stop="openAuditPanel">
-            <span>🍅</span>
+          <button type="button" class="tnr-hud-btn gold" title="智能审校" @click.stop="openAuditPanel">
+            <ShieldCheck :size="14" aria-hidden="true" />
             <span class="hide-xs">智审</span>
           </button>
           <button
-            v-if="isAdmin"
+            type="button"
             class="tnr-hud-btn danger"
-            title="删除本章"
+            title="移入回收站"
             @click.stop="emit('delete-chapter', activeChapter)"
           >
-            <Trash2 :size="14" />
+            <Trash2 :size="14" aria-hidden="true" />
           </button>
         </div>
       </header>
@@ -226,21 +253,21 @@
       <div v-if="showAuditPanel && activeAudit" class="tnr-audit-drawer" @click.stop>
         <div class="tnr-audit-head">
           <strong>
-            🍅 番茄智审 {{ activeAudit.score ?? 100 }} 分（风险 {{ (activeAudit.sensitive_hits || []).length }} · 错字
+            智审评分 {{ activeAudit.score ?? 100 }} 分（风险 {{ (activeAudit.sensitive_hits || []).length }} · 错字
             {{ (activeAudit.typo_hits || []).length }}）
           </strong>
           <div class="tnr-audit-btns">
-            <button class="tnr-mini-pill gold" @click="handleAutoFix">✨ 一键修复并保存</button>
-            <button class="tnr-mini-pill" @click="showAuditPanel = false">收起</button>
+            <button type="button" class="tnr-mini-pill gold" @click="handleAutoFix">一键修复并保存</button>
+            <button type="button" class="tnr-mini-pill" @click="showAuditPanel = false">收起</button>
           </div>
         </div>
       </div>
 
       <!-- Quick TTS / Auto-scroll Floating Status Pill When Active -->
       <div v-if="(ttsPlaying || autoScrollActive) && !showHud && !activeDrawer" class="tnr-live-float" @click.stop="openSheet('listen')">
-        <span v-if="ttsPlaying">🎧 听书中 {{ ttsRate }}x</span>
-        <span v-else>⏩ 自动阅读 {{ prefs.autoScrollSpeed }}x</span>
-        <button class="tnr-float-stop" @click.stop="stopListenAndAuto">停止</button>
+        <span v-if="ttsPlaying">听书中 {{ ttsRate }}x</span>
+        <span v-else>自动阅读 {{ prefs.autoScrollSpeed }}x</span>
+        <button type="button" class="tnr-float-stop" @click.stop="stopListenAndAuto">停止</button>
       </div>
 
       <!-- Scrub Preview Bubble -->
@@ -376,18 +403,20 @@
 
         <div class="tnr-sheet-row toggles">
           <button
+            type="button"
             class="tnr-toggle-pill"
             :class="{ active: prefs.volumeKeyTurn }"
             @click="prefs.volumeKeyTurn = !prefs.volumeKeyTurn"
           >
-            <span>🔊 音量键翻页：{{ prefs.volumeKeyTurn ? "已开启" : "已关闭" }}</span>
+            <span>音量键翻页：{{ prefs.volumeKeyTurn ? "已开启" : "已关闭" }}</span>
           </button>
           <button
+            type="button"
             class="tnr-toggle-pill"
             :class="{ active: prefs.keepScreenOn }"
             @click="prefs.keepScreenOn = !prefs.keepScreenOn"
           >
-            <span>💡 屏幕常亮：{{ prefs.keepScreenOn ? "已开启" : "已关闭" }}</span>
+            <span>屏幕常亮：{{ prefs.keepScreenOn ? "已开启" : "已关闭" }}</span>
           </button>
         </div>
       </section>
@@ -396,19 +425,20 @@
       <section v-if="activeDrawer === 'listen'" class="tnr-sheet" @click.stop>
         <div class="tnr-listen-grid">
           <div class="tnr-listen-card">
-            <div class="tnr-listen-title">🎧 语音听书朗读</div>
+            <div class="tnr-listen-title">语音听书朗读</div>
             <div class="tnr-listen-row">
-              <button class="tnr-chip-btn" :class="{ active: ttsSupported }" :disabled="!ttsSupported" @click="toggleTts">
-                {{ !ttsSupported ? "当前环境不支持语音朗读" : ttsPlaying ? "⏸ 暂停朗读" : "▶ 开始听书" }}
+              <button type="button" class="tnr-chip-btn" :class="{ active: ttsSupported }" :disabled="!ttsSupported" @click="toggleTts">
+                {{ !ttsSupported ? "当前环境不支持语音朗读" : ttsPlaying ? "暂停朗读" : "开始听书" }}
               </button>
-              <button v-if="ttsPlaying" class="tnr-chip-btn" @click="stopTts">停止</button>
+              <button v-if="ttsPlaying" type="button" class="tnr-chip-btn" @click="stopTts">停止</button>
             </div>
-            <p v-if="!ttsSupported" class="tnr-mini-lbl">系统 WebView 未内置语音合成引擎，可使用右侧自动阅读滚屏。</p>
+            <p v-if="!ttsSupported" class="tnr-mini-lbl">系统 WebView 未内置语音合成引擎，可使用下方自动阅读滚屏。</p>
             <div v-else class="tnr-listen-row">
               <span class="tnr-mini-lbl">语速</span>
               <button
                 v-for="r in [0.9, 1.0, 1.25, 1.5, 2.0]"
                 :key="r"
+                type="button"
                 class="tnr-chip-btn sm"
                 :class="{ active: ttsRate === r }"
                 @click="setTtsRate(r)"
@@ -419,10 +449,10 @@
           </div>
 
           <div class="tnr-listen-card">
-            <div class="tnr-listen-title">⏩ 自动阅读（自动翻页 / 滚屏）</div>
+            <div class="tnr-listen-title">自动阅读（自动翻页 / 滚屏）</div>
             <div class="tnr-listen-row">
-              <button class="tnr-chip-btn" :class="{ active: autoScrollActive }" @click="toggleAutoScroll">
-                {{ autoScrollActive ? "⏸ 停止自动" : "▶ 开启自动阅读" }}
+              <button type="button" class="tnr-chip-btn" :class="{ active: autoScrollActive }" @click="toggleAutoScroll">
+                {{ autoScrollActive ? "停止自动" : "开启自动阅读" }}
               </button>
             </div>
             <div class="tnr-listen-row">
@@ -448,14 +478,14 @@
         <div ref="tocListRef" class="tnr-toc-list">
           <button
             v-for="c in displayedTocChapters"
-            :key="c.filename"
+            :key="chKey(c)"
             class="tnr-toc-item"
-            :class="{ active: c.filename === activeChapter?.filename }"
+            :class="{ active: chKey(c) === chKey(activeChapter) }"
             @click="selectChapterFromToc(c)"
           >
             <span class="tnr-toc-name">{{ chapterLabel(c) }}</span>
-            <span v-if="chapterProgress[c.filename]" class="tnr-toc-cur">已读 {{ chapterProgress[c.filename].read_percent }}%</span>
-            <span v-if="c.filename === activeChapter?.filename" class="tnr-toc-cur">当前</span>
+            <span v-if="progressEntryFor(c)" class="tnr-toc-cur tabular-nums">已读 {{ progressEntryFor(c).read_percent }}%</span>
+            <span v-if="chKey(c) === chKey(activeChapter)" class="tnr-toc-cur">当前</span>
           </button>
         </div>
       </aside>
@@ -466,12 +496,14 @@
 <script setup>
 import {
   ChevronLeft,
-  Film,
   Headphones,
   ListOrdered,
   Moon,
+  PenSquare,
   Pencil,
+  Save,
   Settings2,
+  ShieldCheck,
   Sun,
   Trash2
 } from "lucide-vue-next";
@@ -488,9 +520,8 @@ const props = defineProps({
   initialContent: { type: String, required: true },
   initialAudit: { type: Object, default: null },
   chapterProgress: { type: Object, required: true },
-  isAdmin: Boolean,
-  chapterComicLink: { type: Object, default: null },
   fetchChapterContent: { type: Function, required: true },
+  fetchChapterExtras: { type: Function, default: null },
   saveChapterContent: { type: Function, default: null },
   savingChapter: { type: Boolean, default: false }
 });
@@ -502,15 +533,29 @@ const emit = defineEmits([
   "save-chapter",
   "run-audit",
   "run-autofix",
-  "open-comic",
+  "open-editor",
   "delete-chapter",
   "toast"
 ]);
 
+function chKey(ch) {
+  return ch?.rel_path || ch?.filename || "";
+}
+
+function progressEntryFor(ch) {
+  const key = chKey(ch);
+  return props.chapterProgress?.[key] || (ch?.filename ? props.chapterProgress?.[ch.filename] : null) || null;
+}
+
+function openInDualEditor() {
+  flushScrollProgress();
+  emit("open-editor", activeChapter.value);
+}
+
 function loadSavedPrefs() {
   const defaults = {
     pageMode: "curl",
-    theme: "obsidian",
+    theme: "ivory",
     lastDayTheme: "sepia",
     fontSize: 19,
     lineHeight: 1.85,
@@ -589,7 +634,8 @@ function reportPageProgress() {
   const total = currentPages.value.at(-1)?.endChar || 0;
   if (!page || !total) return;
   reportReadingPosition({
-    chapter_file: activeChapter.value.filename,
+    rel_path: chKey(activeChapter.value),
+    chapter_file: activeChapter.value.filename || chKey(activeChapter.value),
     read_percent: Math.floor(page.endChar / total * 100),
     char_offset: page.startChar,
     scroll_ratio: page.startChar / total
@@ -688,9 +734,10 @@ function queueScrollProgress() {
   if (!total) return;
   const offset = scrollOffsetAt(article, rect.top, entry);
   const bottomOffset = scrollOffsetAt(article, rect.bottom, entry);
-  if (pendingScrollPosition?.chapter_file !== activeChapter.value.filename) flushScrollProgress();
+  if (pendingScrollPosition?.chapter_file !== (activeChapter.value.filename || chKey(activeChapter.value))) flushScrollProgress();
   pendingScrollPosition = {
-    chapter_file: activeChapter.value.filename,
+    rel_path: chKey(activeChapter.value),
+    chapter_file: activeChapter.value.filename || chKey(activeChapter.value),
     read_percent: Math.min(100, Math.floor(bottomOffset / total * 100)),
     char_offset: offset,
     scroll_ratio: offset / total
@@ -722,14 +769,75 @@ function restoreScrollProgress(chapter, offset) {
 }
 const chapterCache = reactive(Object.create(null));
 const chapterRev = reactive(Object.create(null));
+const extrasCache = reactive(Object.create(null));
 const pagesSignatureMap = Object.create(null);
 const pendingChapters = new Map();
+const pendingExtras = new Map();
+
+function splitBodyAndAuthorNote(text) {
+  const raw = String(text || "");
+  const m1 = raw.indexOf("【作者有话说】");
+  const m2 = raw.indexOf("【作家的话】");
+  let idx = -1;
+  let markerLen = 0;
+  if (m1 >= 0 && (m2 < 0 || m1 <= m2)) {
+    idx = m1;
+    markerLen = "【作者有话说】".length;
+  } else if (m2 >= 0) {
+    idx = m2;
+    markerLen = "【作家的话】".length;
+  }
+  if (idx < 0) return { body: raw, note: "" };
+  const body = raw.slice(0, idx).trimEnd();
+  const note = raw
+    .slice(idx + markerLen)
+    .replace(/^[\s:：]+/, "")
+    .trim();
+  return { body, note };
+}
 
 function writeChapterCache(filename, content, audit = null) {
   if (!filename || typeof content !== "string") return;
-  chapterCache[filename] = { content, audit };
+  const { note } = splitBodyAndAuthorNote(content);
+  chapterCache[filename] = { content, audit, parsedNote: note };
   chapterRev[filename] = (chapterRev[filename] || 0) + 1;
   delete pagesSignatureMap[filename];
+}
+
+function ensureChapterExtras(ch) {
+  if (typeof props.fetchChapterExtras !== "function" || !ch) return;
+  const key = chKey(ch);
+  if (!key || extrasCache[key] !== undefined || pendingExtras.has(key)) return;
+  const req = Promise.resolve()
+    .then(() => props.fetchChapterExtras(ch))
+    .then((meta) => {
+      if (disposed) return;
+      if (!meta || meta.notes_stale) {
+        extrasCache[key] = null;
+        return;
+      }
+      const author_note = typeof meta.author_note === "string" ? meta.author_note.trim() : "";
+      const chapter_comments = Array.isArray(meta.chapter_comments)
+        ? meta.chapter_comments.map((x) => String(x || "").trim()).filter(Boolean)
+        : [];
+      extrasCache[key] = author_note || chapter_comments.length ? { author_note, chapter_comments } : null;
+    })
+    .catch(() => {
+      extrasCache[key] = null;
+    })
+    .finally(() => pendingExtras.delete(key));
+  pendingExtras.set(key, req);
+}
+
+function chapterEndInteraction(ch) {
+  if (!ch) return null;
+  const key = chKey(ch);
+  const ext = key ? extrasCache[key] : null;
+  const parsedNote = ch.filename ? chapterCache[ch.filename]?.parsedNote || "" : "";
+  const authorNote = ext?.author_note || parsedNote || "";
+  const comments = ext?.chapter_comments || [];
+  if (!authorNote && !comments.length) return null;
+  return { authorNote, comments };
 }
 
 if (props.currentChapter?.filename && typeof props.initialContent === "string") {
@@ -910,7 +1018,8 @@ const measureBoxStyle = computed(() => {
 });
 
 function splitParagraphs(text, ch = null) {
-  const lines = String(text || "")
+  const { body } = splitBodyAndAuthorNote(text);
+  const lines = String(body || "")
     .split(/\n+/)
     .map((l) => l.replace(/^#+\s*/, "").trim())
     .filter(Boolean);
@@ -962,6 +1071,27 @@ const topSheetChapter = computed(() => {
 const topSheetPage = computed(() => {
   if (transitionDir.value === "prev") return peekTarget.value?.page || null;
   return currentPages.value[currentPageIdx.value] || { isFirstPage: true, chunks: [{ text: "正在加载...", noIndent: false, paraIdx: 0 }] };
+});
+const underlayInteraction = computed(() => {
+  if (transitionDir.value === "next" && peekTarget.value) {
+    return peekTarget.value.pageIndex >= peekTarget.value.totalPages - 1
+      ? chapterEndInteraction(peekTarget.value.chapter)
+      : null;
+  }
+  if (transitionDir.value === "prev" && currentPageIdx.value >= Math.max(0, currentPages.value.length - 1)) {
+    return chapterEndInteraction(activeChapter.value);
+  }
+  return null;
+});
+const topSheetInteraction = computed(() => {
+  if (transitionDir.value === "prev" && peekTarget.value) {
+    return peekTarget.value.pageIndex >= peekTarget.value.totalPages - 1
+      ? chapterEndInteraction(peekTarget.value.chapter)
+      : null;
+  }
+  const total = currentPages.value.length;
+  if (!total || currentPageIdx.value < total - 1) return null;
+  return chapterEndInteraction(activeChapter.value);
 });
 const topSheetChapterTitle = computed(() => chapterLabel(topSheetChapter.value));
 const topSheetPageLabel = computed(() => {
@@ -1249,6 +1379,7 @@ function commitActiveChapter(ch) {
   if (!ch || ch.filename === activeChapter.value?.filename) return;
   activeChapter.value = ch;
   emit("chapter-change", ch);
+  ensureChapterExtras(ch);
   preloadNeighbors(activeChapterIdx.value);
 }
 
@@ -1624,7 +1755,7 @@ async function jumpToChapterByIndex(idx, closeOverlaysAfter = true) {
   try {
     await ensureChapterLoaded(ch);
     if (disposed) return false;
-    const offset = props.chapterProgress[ch.filename]?.char_offset || 0;
+    const offset = progressEntryFor(ch)?.char_offset || 0;
     if (prefs.pageMode === "scroll") {
       await initScrollStream(ch, offset);
       commitActiveChapter(ch);
@@ -2175,7 +2306,8 @@ function handleBack() {
   return true;
 }
 
-defineExpose({ handleBack, flushReadingProgress: flushScrollProgress, applyChapterContent });
+const flushReadingProgress = flushScrollProgress;
+defineExpose({ handleBack, flushReadingProgress, applyChapterContent });
 
 onMounted(async () => {
   clockTimer = setInterval(() => {
@@ -2190,6 +2322,7 @@ onMounted(async () => {
   syncNativeHardware();
 
   await ensureChapterLoaded(activeChapter.value);
+  ensureChapterExtras(activeChapter.value);
   await nextTick();
   if (pagedStageRef.value) {
     updateStageMetrics();
@@ -2198,7 +2331,7 @@ onMounted(async () => {
     }
     resizeObserver?.observe(pagedStageRef.value);
   }
-  const offset = props.chapterProgress[activeChapter.value.filename]?.char_offset || 0;
+  const offset = progressEntryFor(activeChapter.value)?.char_offset || 0;
   if (prefs.pageMode === "scroll") {
     await initScrollStream(activeChapter.value, offset);
   } else {
@@ -2241,15 +2374,23 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-/* Root & 6 Tomato Themes */
+/* Root & 6 Tomato Themes（默认高质感浅色纸白 ivory，支持一键切换 6 主题与夜间 obsidian） */
 .tnr-root {
-  --tnr-bg: #171411;
-  --tnr-paper: #171411;
-  --tnr-text: #c9beab;
-  --tnr-muted: #7a6f5f;
-  --tnr-accent: #d8b16e;
-  --tnr-border: rgba(216, 177, 110, 0.22);
-  --tnr-hud-bg: rgba(18, 15, 12, 0.94);
+  --tnr-bg: #ebe7de;
+  --tnr-paper: #f8f5ee;
+  --tnr-text: #24211c;
+  --tnr-muted: #787268;
+  --tnr-accent: #d64b32;
+  --tnr-gold: #966a1b;
+  --tnr-border: #e5e0d5;
+  --tnr-hud-bg: rgba(251, 249, 245, 0.96);
+  --tnr-hud-text: #1f1b16;
+  --tnr-hud-sub: #7c7367;
+  --tnr-sheet-bg: #ffffff;
+  --tnr-card-bg: #f7f4ed;
+  --tnr-chip-bg: #f1ede4;
+  --tnr-chip-border: #d8d1c4;
+  --tnr-active-bg: rgba(214, 75, 50, 0.1);
 
   position: fixed;
   inset: 0;
@@ -2263,12 +2404,14 @@ onBeforeUnmount(() => {
 
 .tnr-root.theme-sepia {
   --tnr-bg: #dfd1b8;
-  --tnr-paper: #e8dcc4;
+  --tnr-paper: #efe4ce;
   --tnr-text: #2e2418;
   --tnr-muted: #756450;
-  --tnr-accent: #8b5a1e;
+  --tnr-accent: #b85124;
   --tnr-border: rgba(117, 90, 52, 0.24);
-  --tnr-hud-bg: rgba(34, 27, 20, 0.94);
+  --tnr-hud-bg: rgba(248, 240, 224, 0.96);
+  --tnr-sheet-bg: #fbf5e9;
+  --tnr-card-bg: #f3ead7;
 }
 .tnr-root.theme-jade {
   --tnr-bg: #c1d8c2;
@@ -2277,13 +2420,16 @@ onBeforeUnmount(() => {
   --tnr-muted: #56735c;
   --tnr-accent: #2c6f46;
   --tnr-border: rgba(44, 111, 70, 0.24);
+  --tnr-hud-bg: rgba(235, 244, 235, 0.96);
+  --tnr-sheet-bg: #f4faf4;
+  --tnr-card-bg: #e6f1e7;
 }
 .tnr-root.theme-ivory {
   --tnr-bg: #ebe7de;
-  --tnr-paper: #f6f3ec;
+  --tnr-paper: #f8f5ee;
   --tnr-text: #24211c;
   --tnr-muted: #787268;
-  --tnr-accent: #a66d26;
+  --tnr-accent: #d64b32;
 }
 .tnr-root.theme-warm {
   --tnr-bg: #e7cfac;
@@ -2291,6 +2437,9 @@ onBeforeUnmount(() => {
   --tnr-text: #352312;
   --tnr-muted: #846142;
   --tnr-accent: #9b4f15;
+  --tnr-hud-bg: rgba(249, 238, 220, 0.96);
+  --tnr-sheet-bg: #fcf4e7;
+  --tnr-card-bg: #f5e8d2;
 }
 .tnr-root.theme-ink {
   --tnr-bg: #cad9dd;
@@ -2298,6 +2447,26 @@ onBeforeUnmount(() => {
   --tnr-text: #1d2c30;
   --tnr-muted: #546c72;
   --tnr-accent: #256474;
+  --tnr-hud-bg: rgba(237, 243, 245, 0.96);
+  --tnr-sheet-bg: #f5f9fa;
+  --tnr-card-bg: #e8f0f2;
+}
+.tnr-root.theme-obsidian {
+  --tnr-bg: #171411;
+  --tnr-paper: #171411;
+  --tnr-text: #c9beab;
+  --tnr-muted: #8a7e6c;
+  --tnr-accent: #d8b16e;
+  --tnr-gold: #f5dda9;
+  --tnr-border: rgba(216, 177, 110, 0.24);
+  --tnr-hud-bg: rgba(22, 18, 14, 0.95);
+  --tnr-hud-text: #f4ebd9;
+  --tnr-hud-sub: #a9987d;
+  --tnr-sheet-bg: #1c1814;
+  --tnr-card-bg: rgba(255, 255, 255, 0.04);
+  --tnr-chip-bg: rgba(255, 255, 255, 0.06);
+  --tnr-chip-border: rgba(216, 177, 110, 0.3);
+  --tnr-active-bg: rgba(216, 177, 110, 0.16);
 }
 
 .tnr-root.font-sans {
@@ -2334,7 +2503,7 @@ onBeforeUnmount(() => {
   height: 100%;
   overflow: hidden;
   background: var(--tnr-paper);
-  box-shadow: 0 0 40px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 0 32px rgba(31, 27, 22, 0.12);
 }
 
 .tnr-page-sheet {
@@ -2442,6 +2611,43 @@ onBeforeUnmount(() => {
   flex: 1;
   overflow: hidden;
 }
+.tnr-page-content.has-note-card {
+  overflow-y: auto;
+}
+
+/* 章末「作者有话说与互动话题」卡片 */
+.tnr-author-note-card {
+  margin-top: 22px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--tnr-card-bg);
+  border: 1px solid var(--tnr-border);
+  border-left: 4px solid var(--tnr-accent);
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--tnr-text);
+  user-select: text;
+}
+.tnr-author-note-head {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tnr-accent);
+  margin-bottom: 6px;
+}
+.tnr-author-note-body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tnr-author-comments {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--tnr-muted);
+}
 
 .tnr-chap-heading,
 .tnr-measure-box :deep(.tnr-chap-heading) {
@@ -2491,9 +2697,10 @@ onBeforeUnmount(() => {
   z-index: 15;
   padding: 8px 16px;
   border-radius: 999px;
-  background: rgba(15, 12, 9, 0.88);
+  background: var(--tnr-sheet-bg);
   border: 1px solid var(--tnr-border);
-  color: #f5dda9;
+  color: var(--tnr-accent);
+  box-shadow: 0 8px 24px rgba(31, 27, 22, 0.14);
   font-size: 12.5px;
 }
 
@@ -2592,8 +2799,8 @@ onBeforeUnmount(() => {
   padding: max(10px, env(safe-area-inset-top)) 14px 10px;
   background: var(--tnr-hud-bg);
   backdrop-filter: blur(12px);
-  border-bottom: 1px solid rgba(216, 177, 110, 0.22);
-  color: #f4ebd9;
+  border-bottom: 1px solid var(--tnr-border);
+  color: var(--tnr-hud-text);
   transform: translateY(-108%);
   transition: transform 0.22s ease;
 }
@@ -2614,14 +2821,14 @@ onBeforeUnmount(() => {
 .tnr-hud-chap {
   font-size: 13px;
   font-weight: 700;
-  color: #fff2da;
+  color: var(--tnr-hud-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .tnr-hud-sub {
   font-size: 10.5px;
-  color: #a9987d;
+  color: var(--tnr-hud-sub);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2639,24 +2846,33 @@ onBeforeUnmount(() => {
   gap: 4px;
   padding: 6px 10px;
   border-radius: 999px;
-  border: 1px solid rgba(216, 177, 110, 0.34);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f3e6d0;
+  border: 1px solid var(--tnr-chip-border);
+  background: var(--tnr-chip-bg);
+  color: var(--tnr-hud-text);
   font-size: 12px;
   white-space: nowrap;
   flex-shrink: 0;
 }
 .tnr-hud-btn.gold {
-  background: linear-gradient(135deg, #f3d8a0, #c49245);
-  color: #1a1209;
+  background: var(--tnr-accent);
+  color: #ffffff;
   border-color: transparent;
   font-weight: 700;
 }
+.tnr-root.theme-obsidian .tnr-hud-btn.gold {
+  background: linear-gradient(135deg, #f3d8a0, #c49245);
+  color: #1a1209;
+}
 .tnr-hud-btn.accent {
-  background: rgba(216, 177, 110, 0.2);
-  color: #ffe3aa;
+  background: var(--tnr-active-bg);
+  border-color: var(--tnr-accent);
+  color: var(--tnr-accent);
 }
 .tnr-hud-btn.danger {
+  color: #c53030;
+  border-color: rgba(197, 48, 48, 0.35);
+}
+.tnr-root.theme-obsidian .tnr-hud-btn.danger {
   color: #fca5a5;
   border-color: rgba(239, 68, 68, 0.38);
 }
@@ -2670,8 +2886,8 @@ onBeforeUnmount(() => {
   padding: 10px 14px max(10px, env(safe-area-inset-bottom));
   background: var(--tnr-hud-bg);
   backdrop-filter: blur(12px);
-  border-top: 1px solid rgba(216, 177, 110, 0.22);
-  color: #f4ebd9;
+  border-top: 1px solid var(--tnr-border);
+  color: var(--tnr-hud-text);
   transform: translateY(108%);
   transition: transform 0.22s ease;
 }
@@ -2684,13 +2900,13 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   padding-bottom: 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid var(--tnr-border);
 }
 .tnr-chap-step {
   cursor: pointer;
   background: transparent;
   border: 0;
-  color: #e6d6bc;
+  color: var(--tnr-hud-text);
   font-size: 12.5px;
   padding: 4px 6px;
   white-space: nowrap;
@@ -2701,7 +2917,7 @@ onBeforeUnmount(() => {
 }
 .tnr-chap-slider {
   flex: 1;
-  accent-color: #d8b16e;
+  accent-color: var(--tnr-accent);
   height: 4px;
 }
 
@@ -2714,7 +2930,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
   background: transparent;
   border: 0;
-  color: #cfc0a6;
+  color: var(--tnr-hud-sub);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2723,7 +2939,8 @@ onBeforeUnmount(() => {
   padding: 4px 0;
 }
 .tnr-nav-tab.active {
-  color: #f5dda9;
+  color: var(--tnr-accent);
+  font-weight: 600;
 }
 
 /* Scrub Bubble */
@@ -2735,15 +2952,15 @@ onBeforeUnmount(() => {
   z-index: 280;
   padding: 8px 16px;
   border-radius: 12px;
-  background: rgba(18, 15, 12, 0.96);
-  border: 1px solid rgba(216, 177, 110, 0.48);
-  color: #f7ebd6;
+  background: var(--tnr-sheet-bg);
+  border: 1px solid var(--tnr-border);
+  color: var(--tnr-hud-text);
   font-size: 13px;
   max-width: 84vw;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 10px 28px rgba(31, 27, 22, 0.16);
 }
 
 /* Settings & Listen Bottom Sheet */
@@ -2756,14 +2973,14 @@ onBeforeUnmount(() => {
   max-width: 760px;
   margin: 0 auto;
   padding: 14px 16px;
-  background: rgba(20, 17, 14, 0.98);
-  border: 1px solid rgba(216, 177, 110, 0.28);
+  background: var(--tnr-sheet-bg);
+  border: 1px solid var(--tnr-border);
   border-radius: 18px 18px 0 0;
-  color: #f3e7d2;
+  color: var(--tnr-hud-text);
   display: flex;
   flex-direction: column;
   gap: 11px;
-  box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 -10px 32px rgba(31, 27, 22, 0.14);
 }
 
 .tnr-sheet-row {
@@ -2777,7 +2994,7 @@ onBeforeUnmount(() => {
 }
 .tnr-sheet-lbl {
   font-size: 12px;
-  color: #bfa988;
+  color: var(--tnr-hud-sub);
   width: 34px;
   flex-shrink: 0;
 }
@@ -2794,11 +3011,12 @@ onBeforeUnmount(() => {
 }
 .tnr-gold-range {
   flex: 1;
-  accent-color: #d8b16e;
+  accent-color: var(--tnr-accent);
 }
 .tnr-val-tag {
   font-size: 12px;
-  color: #f5dda9;
+  color: var(--tnr-accent);
+  font-weight: 600;
   min-width: 34px;
 }
 .tnr-val-tag.center {
@@ -2810,9 +3028,9 @@ onBeforeUnmount(() => {
   cursor: pointer;
   padding: 5px 12px;
   border-radius: 999px;
-  border: 1px solid rgba(216, 177, 110, 0.3);
-  background: rgba(255, 255, 255, 0.05);
-  color: #efe1c6;
+  border: 1px solid var(--tnr-chip-border);
+  background: var(--tnr-chip-bg);
+  color: var(--tnr-hud-text);
   font-size: 12px;
 }
 .tnr-chip-btn.sm {
@@ -2820,10 +3038,14 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
 }
 .tnr-chip-btn.active {
-  background: linear-gradient(135deg, #f3d8a0, #c49245);
-  color: #1a1209;
+  background: var(--tnr-accent);
+  color: #ffffff;
   border-color: transparent;
   font-weight: 700;
+}
+.tnr-root.theme-obsidian .tnr-chip-btn.active {
+  background: linear-gradient(135deg, #f3d8a0, #c49245);
+  color: #1a1209;
 }
 
 .tnr-theme-swatches {
@@ -2836,19 +3058,19 @@ onBeforeUnmount(() => {
   cursor: pointer;
   height: 30px;
   border-radius: 8px;
-  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  border: 1.5px solid var(--tnr-chip-border);
   font-size: 10.5px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .tnr-swatch.active {
-  border-color: #f5dda9;
-  box-shadow: 0 0 0 2px rgba(216, 177, 110, 0.35);
+  border-color: var(--tnr-accent);
+  box-shadow: 0 0 0 2px var(--tnr-active-bg);
 }
-.tnr-swatch.sw-sepia { background: #e8dcc4; color: #2e2418; }
+.tnr-swatch.sw-sepia { background: #efe4ce; color: #2e2418; }
 .tnr-swatch.sw-jade { background: #cce0cd; color: #1c2e20; }
-.tnr-swatch.sw-ivory { background: #f6f3ec; color: #24211c; }
+.tnr-swatch.sw-ivory { background: #f8f5ee; color: #24211c; }
 .tnr-swatch.sw-warm { background: #f2debe; color: #352312; }
 .tnr-swatch.sw-ink { background: #d7e4e7; color: #1d2c30; }
 .tnr-swatch.sw-obsidian { background: #1a1612; color: #f4ebd9; }
@@ -2858,15 +3080,16 @@ onBeforeUnmount(() => {
   flex: 1;
   padding: 7px 10px;
   border-radius: 10px;
-  border: 1px solid rgba(216, 177, 110, 0.25);
-  background: rgba(255, 255, 255, 0.04);
-  color: #cfc0a6;
+  border: 1px solid var(--tnr-chip-border);
+  background: var(--tnr-chip-bg);
+  color: var(--tnr-hud-sub);
   font-size: 11.5px;
 }
 .tnr-toggle-pill.active {
-  border-color: rgba(216, 177, 110, 0.55);
-  background: rgba(216, 177, 110, 0.14);
-  color: #ffe8bd;
+  border-color: var(--tnr-accent);
+  background: var(--tnr-active-bg);
+  color: var(--tnr-accent);
+  font-weight: 600;
 }
 
 /* Listen & Auto sheet */
@@ -2876,8 +3099,8 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 .tnr-listen-card {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(216, 177, 110, 0.2);
+  background: var(--tnr-card-bg);
+  border: 1px solid var(--tnr-border);
   border-radius: 12px;
   padding: 10px 12px;
   display: flex;
@@ -2887,7 +3110,7 @@ onBeforeUnmount(() => {
 .tnr-listen-title {
   font-size: 13px;
   font-weight: 700;
-  color: #f5dda9;
+  color: var(--tnr-hud-text);
 }
 .tnr-listen-row {
   display: flex;
@@ -2897,7 +3120,7 @@ onBeforeUnmount(() => {
 }
 .tnr-mini-lbl {
   font-size: 11.5px;
-  color: #c2b093;
+  color: var(--tnr-hud-sub);
 }
 
 /* Left Slide-out TOC Drawer */
@@ -2908,17 +3131,17 @@ onBeforeUnmount(() => {
   bottom: 0;
   width: min(82vw, 340px);
   z-index: 285;
-  background: #17130f;
-  border-right: 1px solid rgba(216, 177, 110, 0.3);
+  background: var(--tnr-sheet-bg);
+  border-right: 1px solid var(--tnr-border);
   display: flex;
   flex-direction: column;
   padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
-  box-shadow: 16px 0 42px rgba(0, 0, 0, 0.72);
+  box-shadow: 12px 0 36px rgba(31, 27, 22, 0.16);
 }
 .tnr-toc-head {
   padding: 16px 14px;
-  border-bottom: 1px solid rgba(216, 177, 110, 0.2);
+  border-bottom: 1px solid var(--tnr-border);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2927,11 +3150,11 @@ onBeforeUnmount(() => {
 .tnr-toc-book {
   font-size: 15px;
   font-weight: 700;
-  color: #fff0d4;
+  color: var(--tnr-hud-text);
 }
 .tnr-toc-meta {
   font-size: 11.5px;
-  color: #a9987d;
+  color: var(--tnr-hud-sub);
   margin-top: 2px;
 }
 .tnr-toc-list {
@@ -2952,13 +3175,16 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   border: 0;
   background: transparent;
-  color: #dfd0b8;
+  color: var(--tnr-hud-text);
   font-size: 13px;
   text-align: left;
 }
+.tnr-toc-item:hover {
+  background: var(--tnr-card-bg);
+}
 .tnr-toc-item.active {
-  background: rgba(216, 177, 110, 0.16);
-  color: #f7dfa9;
+  background: var(--tnr-active-bg);
+  color: var(--tnr-accent);
   font-weight: 700;
 }
 .tnr-toc-name {
@@ -2970,8 +3196,8 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(216, 177, 110, 0.28);
-  color: #ffe3aa;
+  background: var(--tnr-active-bg);
+  color: var(--tnr-accent);
   flex-shrink: 0;
 }
 
@@ -2983,12 +3209,13 @@ onBeforeUnmount(() => {
   transform: translateX(-50%);
   width: min(92vw, 680px);
   z-index: 276;
-  background: #1d1712;
-  border: 1px solid rgba(216, 177, 110, 0.42);
+  background: var(--tnr-sheet-bg);
+  border: 1px solid var(--tnr-border);
   border-radius: 12px;
   padding: 10px 14px;
-  color: #f4ebd9;
+  color: var(--tnr-hud-text);
   font-size: 12.5px;
+  box-shadow: 0 10px 30px rgba(31, 27, 22, 0.14);
 }
 .tnr-audit-head {
   display: flex;
@@ -3005,14 +3232,15 @@ onBeforeUnmount(() => {
   cursor: pointer;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid rgba(216, 177, 110, 0.34);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f3e6d0;
+  border: 1px solid var(--tnr-chip-border);
+  background: var(--tnr-chip-bg);
+  color: var(--tnr-hud-text);
   font-size: 11.5px;
 }
 .tnr-mini-pill.gold {
-  background: linear-gradient(135deg, #f3d8a0, #c49245);
-  color: #1a1209;
+  background: var(--tnr-accent);
+  color: #ffffff;
+  border-color: transparent;
   font-weight: 700;
 }
 
@@ -3026,9 +3254,10 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 6px 12px;
   border-radius: 999px;
-  background: rgba(20, 17, 14, 0.88);
-  border: 1px solid rgba(216, 177, 110, 0.42);
-  color: #f5dda9;
+  background: var(--tnr-sheet-bg);
+  border: 1px solid var(--tnr-border);
+  color: var(--tnr-accent);
+  box-shadow: 0 4px 16px rgba(31, 27, 22, 0.12);
   font-size: 11.5px;
   cursor: pointer;
 }
@@ -3036,10 +3265,14 @@ onBeforeUnmount(() => {
   cursor: pointer;
   border: 0;
   border-radius: 999px;
-  background: rgba(239, 68, 68, 0.25);
-  color: #fecaca;
+  background: rgba(197, 48, 48, 0.14);
+  color: #c53030;
   padding: 2px 8px;
   font-size: 11px;
+}
+.tnr-root.theme-obsidian .tnr-float-stop {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fecaca;
 }
 
 /* Fullscreen Editor */
@@ -3048,7 +3281,7 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #14110e;
+  background: var(--tnr-paper);
 }
 .tnr-editor-bar {
   display: flex;
@@ -3056,12 +3289,13 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   padding: max(10px, env(safe-area-inset-top)) 14px 10px;
-  border-bottom: 1px solid rgba(216, 177, 110, 0.22);
+  background: var(--tnr-hud-bg);
+  border-bottom: 1px solid var(--tnr-border);
 }
 .tnr-editor-title {
   font-size: 13.5px;
   font-weight: 700;
-  color: #fff0d4;
+  color: var(--tnr-hud-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3072,10 +3306,10 @@ onBeforeUnmount(() => {
   max-width: 820px;
   margin: 0 auto;
   padding: 18px;
-  background: #14110e;
+  background: var(--tnr-paper);
   border: 0;
   outline: none;
-  color: #f2e8d4;
+  color: var(--tnr-text);
   font-size: 15px;
   line-height: 1.85;
   resize: none;

@@ -1,15 +1,19 @@
-# Default-deny the first source import: this workspace also contains live user data.
+# Default-deny the source import: this workspace also contains live user data and release artifacts.
 /*
 !/.gitignore
 !/.gitattributes
+!/AGENTS.md
 !/README.md
 !/requirements*.txt
 !/build_exe.ps1
 !/backend/
 /backend/*
 !/backend/*.py
+!/backend/novel/
+!/backend/novel/**
 !/frontend/
 /frontend/*
+!/frontend/DESIGN.md
 !/frontend/src/
 !/frontend/tests/
 !/frontend/index.html
@@ -22,24 +26,11 @@
 !/ops/
 /ops/*
 !/ops/*.sh
-!/ops/prepare_release.py
+!/ops/*.py
+!/ops/*.ps1
 !/docs/
 /docs/*
 !/docs/*.md
-!/design_refs/
-/design_refs/*
-!/JuQingChuangZuo/
-/JuQingChuangZuo/*
-!/JuQingChuangZuo/GEMINI.md
-!/JuQingChuangZuo/.agents/
-/JuQingChuangZuo/.agents/*
-!/JuQingChuangZuo/.agents/skills/
-/JuQingChuangZuo/.agents/skills/*
-!/JuQingChuangZuo/.agents/skills/comic-volume-creator/
-/JuQingChuangZuo/.agents/skills/comic-volume-creator/*
-!/JuQingChuangZuo/.agents/skills/comic-volume-creator/SKILL.md
-!/design_refs/hero_art.png
-!/design_refs/sidebar_bg.png
 
 __pycache__/
 *.py[cod]
@@ -52,3 +43,4 @@ __pycache__/
 access_password
 auth_token
 .bridge-config.json
+.user_settings.json

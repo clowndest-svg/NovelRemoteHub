@@ -8,8 +8,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/api": "http://127.0.0.1:18666",
-      "/comics": "http://127.0.0.1:18666",
-      "/design-refs": "http://127.0.0.1:18666"
+      "/novel/api": "http://127.0.0.1:18666"
     }
   },
   build: {

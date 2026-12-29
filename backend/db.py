@@ -1,3 +1,14 @@
+"""墨枢书阁单用户 SQLite 数据层（data/novel_studio.db）。
+
+核心职责：
+1. 7 张核心表 + meta_kv（novels / novel_chapters / novel_bookshelf / novel_chapter_progress /
+   writing_tasks / chapter_revisions / deleted_tombstones）；
+2. 基于 (file_mtime_ns, file_size) 的增量章节索引，千章书库无变化时零磁盘重读；
+3. 首次启动以只读 URI (?mode=ro) 从旧 unified_hub.db 一次性迁入 admin 的书架与精确进度，
+   绝不修改或 DROP 旧库；
+4. 章节历史快照、行级 Diff、恢复、AI 任务持久化与软删回收站索引。
+"""
+import difflib
 import hashlib
 import json
 import os
@@ -7,33 +18,170 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any, Optional
-from uuid import uuid4
+from urllib.parse import quote
 
-from backend.comic_publication import ACTIVE_EDITION, MANIFEST, POLICY, active_edition, load_json, pick_cover, published_files
-from backend.comic_timeline import SCHEMA
-from backend.config import COMICS_DIR, DB_PATH, NOVEL_DATA_DIR, NOVELS_DIR, assert_in_creation_workspace
+from backend.config import DB_PATH, LEGACY_UNIFIED_DB_PATH, NOVELS_DIR
 from backend.redis_mgr import redis_mgr
 
-_DB_LOCK = threading.Lock()
-_WRITE_LOCK = _DB_LOCK
-_AUTH_USERS_LOCK = threading.RLock()
-
-_AUTH_USERS_IMPORT_CACHE: dict[tuple[str, str], tuple[int, int]] = {}
-_NOVEL_FINGERPRINTS: dict[tuple[str, str], dict[str, Any]] = {}
-_COMIC_FINGERPRINTS: dict[tuple[str, str], dict[str, Any]] = {}
+_DB_LOCK = threading.RLock()
+_HEALTH_LOCK = threading.Lock()
+_HEALTH_CACHE: dict[str, tuple[float, bool]] = {}
+_SYNC_CACHE_LOCK = threading.Lock()
+_LAST_SYNC_TS: dict[str, float] = {}
 SCAN_ERRORS: dict[str, str] = {}
 
-_WIN_RESERVED_NAME = re.compile(r"^(?:con|aux|prn|nul|(?:com|lpt)[1-9])$", re.I)
-_SERIES_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_CHINESE_NUMS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CHINESE_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_VOL_NUM_RE = re.compile(r"第?\s*([0-9零〇一二两三四五六七八九十百千万]+)\s*[卷部篇季]")
+_CHAP_NUM_RE = re.compile(r"第?\s*([0-9零〇一二两三四五六七八九十百千万]+)\s*[章节回话集]")
+_LEADING_NUM_RE = re.compile(r"^(\d+)")
+_MAX_REVISIONS_PER_CHAPTER = 50
+
+
+def _cn_or_int(token: str) -> Optional[int]:
+    token = token.strip()
+    if not token:
+        return None
+    if token.isdigit():
+        return int(token)
+    total = 0
+    section = 0
+    num = 0
+    valid = False
+    for ch in token:
+        if ch in _CHINESE_NUMS:
+            num = _CHINESE_NUMS[ch]
+            valid = True
+        elif ch in _CHINESE_UNITS:
+            unit = _CHINESE_UNITS[ch]
+            valid = True
+            if unit == 10000:
+                section = (section + num) * unit
+                total += section
+                section = 0
+            else:
+                if num == 0 and unit == 10 and section == 0:
+                    num = 1
+                section += num * unit
+            num = 0
+        else:
+            return None
+    return (total + section + num) if valid else None
+
+
+def _extract_volume_order(vol_name: str) -> tuple[int, str]:
+    m = _VOL_NUM_RE.search(vol_name)
+    if m:
+        val = _cn_or_int(m.group(1))
+        if val is not None:
+            return val, vol_name
+    m2 = _LEADING_NUM_RE.match(vol_name)
+    if m2:
+        return int(m2.group(1)), vol_name
+    return 999999, vol_name
+
+
+def _extract_chapter_order(filename: str) -> tuple[int, str]:
+    stem = Path(filename).stem
+    m = _CHAP_NUM_RE.search(stem)
+    if m:
+        val = _cn_or_int(m.group(1))
+        if val is not None:
+            return val, stem
+    m2 = _LEADING_NUM_RE.match(stem)
+    if m2:
+        return int(m2.group(1)), stem
+    return 999999, stem
+
+
+def _count_clean_words(text: str) -> int:
+    return len(re.sub(r"\s+", "", text or ""))
+
+
+def _extract_chapter_title(text: str, filename: str) -> str:
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            heading = s.lstrip("#").strip()
+            if heading:
+                return heading
+        break
+    return Path(filename).stem.replace("_", " ").strip() or filename
+
+
+def _pick_book_cover(book_dir: Path) -> tuple[str, int]:
+    settings_dir = book_dir / "00_设定集"
+    best_path = ""
+    best_mtime = -1
+    if settings_dir.is_dir():
+        for ext in ("png", "webp", "jpg", "jpeg"):
+            cand = settings_dir / f"cover.{ext}"
+            if cand.is_file():
+                try:
+                    st = cand.stat()
+                    if st.st_size > 100 and st.st_mtime_ns > best_mtime:
+                        best_mtime = st.st_mtime_ns
+                        best_path = str(cand)
+                except OSError:
+                    continue
+    return best_path, max(0, best_mtime)
+
+
+def _read_book_meta(book_dir: Path, book_id: str) -> dict[str, Any]:
+    meta_file = book_dir / "00_设定集" / "book.json"
+    raw: dict[str, Any] = {}
+    if meta_file.is_file():
+        try:
+            loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except (OSError, ValueError):
+            pass
+    tags = raw.get("tags")
+    if not isinstance(tags, list):
+        tags = []
+    clean_tags = [str(t).strip() for t in tags if str(t).strip()]
+    novel_type = str(raw.get("novel_type") or raw.get("scale_type") or "million_long").strip() or "million_long"
+    status = str(raw.get("status") or "serial").strip() or "serial"
+    if status not in ("serial", "completed", "paused"):
+        status = "serial"
+    return {
+        "title": str(raw.get("title") or book_id).strip() or book_id,
+        "author": str(raw.get("author") or "作者").strip() or "作者",
+        "genre": str(raw.get("genre") or "网文连载").strip() or "网文连载",
+        "novel_type": novel_type,
+        "status": status,
+        "description": str(raw.get("description") or "").strip(),
+        "tags": clean_tags,
+    }
+
+
+def _read_custom_order(chapters_root: Path) -> tuple[list[str], list[str]]:
+    order_file = chapters_root / ".chapter-order.json"
+    if order_file.is_file():
+        try:
+            loaded = json.loads(order_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                vols = [str(x) for x in loaded.get("volumes", []) if isinstance(x, str)]
+                chaps = [str(x) for x in loaded.get("chapters", []) if isinstance(x, str)]
+                return vols, chaps
+        except (OSError, ValueError):
+            pass
+    return [], []
 
 
 def clear_scan_caches() -> None:
-    db_key = str(DB_PATH)
-    for cache in (_AUTH_USERS_IMPORT_CACHE, _NOVEL_FINGERPRINTS, _COMIC_FINGERPRINTS):
-        for k in [k for k in cache if k[0] == db_key]:
-            cache.pop(k, None)
+    with _SYNC_CACHE_LOCK:
+        _LAST_SYNC_TS.clear()
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE.clear()
+    SCAN_ERRORS.clear()
 
 
 def get_conn() -> sqlite3.Connection:
@@ -46,1976 +194,1304 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
-def _user_version_tuple(ver: Any, upd: Any) -> tuple[int, float]:
-    return int(ver or 0), float(upd or 0.0)
-
-
-def _ensure_default_admin(conn: sqlite3.Connection) -> None:
-    """Import auth_users.json with version-aware merge if changed, and ensure admin exists for FKs."""
-    users_json = NOVEL_DATA_DIR / "auth_users.json"
-    now = time.time()
-    cache_key = (str(DB_PATH), str(users_json))
-    if users_json.exists():
-        try:
-            st = users_json.stat()
-            sig = (st.st_mtime_ns, st.st_size)
-            if _AUTH_USERS_IMPORT_CACHE.get(cache_key) != sig:
-                data = json.loads(users_json.read_text(encoding="utf-8")).get("users", {})
-                if isinstance(data, dict):
-                    for uname, info in data.items():
-                        if not isinstance(uname, str) or not uname or not isinstance(info, dict):
-                            continue
-                        cur = conn.execute(
-                            "SELECT password_hash, role, session_version, updated_at FROM users WHERE username = ?",
-                            (uname,),
-                        ).fetchone()
-                        in_hash = str(info.get("password_hash") or "")
-                        in_role = "admin" if uname == "admin" else str(info.get("role") or "reader")
-                        in_ver = int(info.get("session_version", 0) or 0)
-                        in_upd = info.get("updated_at")
-                        if not cur:
-                            conn.execute(
-                                """
-                                INSERT INTO users(username, password_hash, role, session_version, created_by, created_at, updated_at)
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    uname,
-                                    in_hash,
-                                    in_role,
-                                    in_ver,
-                                    str(info.get("created_by") or ""),
-                                    float(info.get("created_at") or now),
-                                    in_upd,
-                                ),
-                            )
-                        else:
-                            cur_tuple = _user_version_tuple(cur["session_version"], cur["updated_at"])
-                            in_tuple = _user_version_tuple(in_ver, in_upd)
-                            if in_tuple > cur_tuple or (in_hash and not cur["password_hash"]):
-                                conn.execute(
-                                    """
-                                    UPDATE users SET password_hash = ?, session_version = ?, updated_at = ?
-                                    WHERE username = ?
-                                    """,
-                                    (
-                                        in_hash or cur["password_hash"],
-                                        max(in_ver, int(cur["session_version"] or 0)),
-                                        in_upd if in_upd is not None else cur["updated_at"],
-                                        uname,
-                                    ),
-                                )
-                _AUTH_USERS_IMPORT_CACHE[cache_key] = sig
-        except Exception:
-            pass
-    has_admin = conn.execute("SELECT 1 FROM users WHERE username = 'admin'").fetchone()
-    if not has_admin:
-        conn.execute(
-            "INSERT OR IGNORE INTO users(username, password_hash, role, session_version, created_at) VALUES ('admin', '', 'admin', 0, ?)",
-            (now,),
-        )
-
-
-def sync_auth_users_json() -> None:
-    """Atomically read-merge-write NOVEL_DATA_DIR/auth_users.json preserving unknown fields and preventing rollbacks."""
-    if not NOVEL_DATA_DIR.exists():
-        return
-    target = NOVEL_DATA_DIR / "auth_users.json"
-    with _AUTH_USERS_LOCK:
-        try:
-            with closing(get_conn()) as conn:
-                rows = conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
-            existing_doc: dict[str, Any] = {}
-            if target.exists():
-                try:
-                    loaded = json.loads(target.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        existing_doc = loaded
-                except Exception:
-                    existing_doc = {}
-            existing_users = existing_doc.get("users")
-            users: dict[str, Any] = dict(existing_users) if isinstance(existing_users, dict) else {}
-            for r in rows:
-                if not r["password_hash"]:
-                    continue
-                uname = r["username"]
-                db_ver = int(r["session_version"] or 0)
-                db_upd = r["updated_at"]
-                prev = users.get(uname)
-                if isinstance(prev, dict):
-                    if _user_version_tuple(prev.get("session_version"), prev.get("updated_at")) > _user_version_tuple(db_ver, db_upd):
-                        continue
-                    entry = dict(prev)
-                else:
-                    entry = {}
-                entry.update(
-                    {
-                        "password_hash": r["password_hash"],
-                        "role": "admin" if uname == "admin" else (r["role"] or "reader"),
-                        "session_version": db_ver,
-                        "created_at": r["created_at"] or entry.get("created_at") or time.time(),
-                    }
-                )
-                if r["created_by"]:
-                    entry["created_by"] = r["created_by"]
-                if db_upd is not None:
-                    entry["updated_at"] = db_upd
-                users[uname] = entry
-            if not users:
-                return
-            out_doc = dict(existing_doc)
-            out_doc["users"] = users
-            payload = json.dumps(out_doc, ensure_ascii=False, indent=2)
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=str(NOVEL_DATA_DIR), prefix=".auth_users-", suffix=".tmp", delete=False
-            ) as tmp:
-                tmp_path = Path(tmp.name)
-                tmp.write(payload)
-            try:
-                if os.name != "nt":
-                    try:
-                        os.chmod(tmp_path, 0o600)
-                    except OSError:
-                        pass
-                os.replace(tmp_path, target)
-            finally:
-                tmp_path.unlink(missing_ok=True)
-            try:
-                st = target.stat()
-                _AUTH_USERS_IMPORT_CACHE[(str(DB_PATH), str(target))] = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                pass
-        except Exception:
-            pass
-
-
-def _migrate_legacy_user_tables(conn: sqlite3.Connection) -> None:
-    """Upgrade legacy tables without FKs (series/volumes/pages/bookshelf/reading_progress) to strict FK schema."""
-    series_fks = conn.execute("PRAGMA foreign_key_list(series)").fetchall()
-    if not series_fks:
-        scols = {r["name"] for r in conn.execute("PRAGMA table_info(series)").fetchall()}
-        src_expr = (
-            "CASE WHEN _ls.source_book_id IS NOT NULL AND EXISTS (SELECT 1 FROM novels n WHERE n.book_id = _ls.source_book_id) "
-            "THEN _ls.source_book_id ELSE NULL END"
-            if "source_book_id" in scols
-            else "NULL"
-        )
-        owner_expr = "COALESCE(_ls.owner_username, 'admin')" if "owner_username" in scols else "'admin'"
-        conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute("PRAGMA legacy_alter_table = ON")
-        conn.executescript(
-            f"""
-            ALTER TABLE series RENAME TO _legacy_series;
-            CREATE TABLE series (
-                series_id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                subtitle TEXT DEFAULT '',
-                author TEXT DEFAULT 'Antigravity × ChatGPT',
-                era TEXT DEFAULT '大唐',
-                tags_json TEXT DEFAULT '[]',
-                cover_image TEXT DEFAULT '',
-                hero_image TEXT DEFAULT '',
-                heat_score TEXT DEFAULT '289.6万',
-                description TEXT DEFAULT '',
-                chatgpt_thread_url TEXT DEFAULT '',
-                source_book_id TEXT DEFAULT NULL REFERENCES novels(book_id) ON DELETE SET NULL ON UPDATE CASCADE,
-                owner_username TEXT DEFAULT 'admin' REFERENCES users(username) ON UPDATE CASCADE,
-                updated_at REAL
-            );
-            INSERT OR IGNORE INTO series(series_id, title, subtitle, author, era, tags_json, cover_image, hero_image, heat_score, description, chatgpt_thread_url, source_book_id, owner_username, updated_at)
-            SELECT _ls.series_id, _ls.title, _ls.subtitle, _ls.author, _ls.era, _ls.tags_json, _ls.cover_image, _ls.hero_image, _ls.heat_score, _ls.description, COALESCE(_ls.chatgpt_thread_url, ''), {src_expr}, {owner_expr}, _ls.updated_at
-            FROM _legacy_series _ls;
-            DROP TABLE _legacy_series;
-            """
-        )
-        conn.execute("PRAGMA legacy_alter_table = OFF")
-        conn.execute("PRAGMA foreign_keys = ON")
-
-    # Self-heal any child table whose FK DDL was rewritten to _legacy_series by modern SQLite
-    broken_children = conn.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type='table' AND sql LIKE '%_legacy_series%'"
-    ).fetchall()
-    if broken_children:
-        conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute("PRAGMA legacy_alter_table = ON")
-        for row in broken_children:
-            tname = row["name"]
-            new_ddl = row["sql"].replace('"_legacy_series"', "series").replace("_legacy_series", "series")
-            tmp_name = f"_heal_{tname}"
-            conn.executescript(
-                f"""
-                DROP TABLE IF EXISTS "{tmp_name}";
-                ALTER TABLE "{tname}" RENAME TO "{tmp_name}";
-                {new_ddl};
-                INSERT INTO "{tname}" SELECT * FROM "{tmp_name}";
-                DROP TABLE "{tmp_name}";
-                """
-            )
-        conn.execute("PRAGMA legacy_alter_table = OFF")
-        conn.execute("PRAGMA foreign_keys = ON")
-
-    shelf_cols = [r["name"] for r in conn.execute("PRAGMA table_info(bookshelf)").fetchall()]
-    if shelf_cols and "username" not in shelf_cols:
-        conn.executescript(
-            """
-            ALTER TABLE bookshelf RENAME TO _legacy_bookshelf;
-            CREATE TABLE bookshelf (
-                username TEXT NOT NULL DEFAULT 'admin' REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-                series_id TEXT NOT NULL REFERENCES series(series_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                added_at REAL,
-                last_read_volume INTEGER DEFAULT 1,
-                last_read_page INTEGER DEFAULT 1,
-                PRIMARY KEY(username, series_id)
-            );
-            INSERT OR IGNORE INTO bookshelf(username, series_id, added_at, last_read_volume, last_read_page)
-            SELECT 'admin', l.series_id, l.added_at, l.last_read_volume, l.last_read_page
-            FROM _legacy_bookshelf l
-            WHERE EXISTS (SELECT 1 FROM series s WHERE s.series_id = l.series_id);
-            DROP TABLE _legacy_bookshelf;
-            """
-        )
-
-    prog_cols = [r["name"] for r in conn.execute("PRAGMA table_info(reading_progress)").fetchall()]
-    if prog_cols and "username" not in prog_cols:
-        conn.executescript(
-            """
-            ALTER TABLE reading_progress RENAME TO _legacy_reading_progress;
-            CREATE TABLE reading_progress (
-                username TEXT NOT NULL DEFAULT 'admin' REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-                series_id TEXT NOT NULL REFERENCES series(series_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                volume_number INTEGER NOT NULL,
-                page_number INTEGER NOT NULL,
-                read_mode TEXT DEFAULT 'dynamic',
-                updated_at REAL,
-                PRIMARY KEY(username, series_id, volume_number)
-            );
-            INSERT OR IGNORE INTO reading_progress(username, series_id, volume_number, page_number, read_mode, updated_at)
-            SELECT 'admin', p.series_id, p.volume_number, p.page_number, p.read_mode, p.updated_at
-            FROM _legacy_reading_progress p
-            WHERE EXISTS (SELECT 1 FROM series s WHERE s.series_id = p.series_id);
-            DROP TABLE _legacy_reading_progress;
-            """
-        )
+def is_local_db_healthy(force: bool = False) -> bool:
+    key = str(DB_PATH)
+    now = time.monotonic()
+    if not force:
+        with _HEALTH_LOCK:
+            cached = _HEALTH_CACHE.get(key)
+            if cached is not None and (now - cached[0]) < 10.0:
+                return cached[1]
+    ok = False
+    try:
+        with closing(get_conn()) as conn:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            ok = bool(row and row[0] == "ok")
+    except Exception:
+        ok = False
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE[key] = (now, ok)
+    return ok
 
 
 def init_db() -> None:
+    """初始化单用户 7 张核心表与 meta_kv，并清理上次意外退出的僵尸运行态任务。"""
     clear_scan_caches()
     with _DB_LOCK:
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = get_conn()
-        try:
+        with closing(get_conn()) as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS users (
-                    username TEXT PRIMARY KEY,
-                    password_hash TEXT NOT NULL DEFAULT '',
-                    role TEXT NOT NULL DEFAULT 'reader',
-                    session_version INTEGER NOT NULL DEFAULT 0,
-                    created_by TEXT DEFAULT '',
-                    created_at REAL,
-                    updated_at REAL
-                );
-
-                CREATE TABLE IF NOT EXISTS revoked_sessions (
-                    token_hash TEXT PRIMARY KEY,
-                    username TEXT DEFAULT '',
-                    expires_at INTEGER NOT NULL DEFAULT 0,
-                    revoked_at REAL
+                CREATE TABLE IF NOT EXISTS meta_kv (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS novels (
                     book_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
-                    author TEXT DEFAULT '作者',
-                    genre TEXT DEFAULT '科幻修真 / 网文',
-                    novel_type TEXT DEFAULT 'million_long',
-                    description TEXT DEFAULT '',
-                    chapter_count INTEGER DEFAULT 0,
-                    word_count INTEGER DEFAULT 0,
-                    owner_username TEXT DEFAULT 'admin' REFERENCES users(username) ON UPDATE CASCADE,
-                    updated_at REAL
+                    author TEXT NOT NULL DEFAULT '作者',
+                    genre TEXT NOT NULL DEFAULT '网文连载',
+                    novel_type TEXT NOT NULL DEFAULT 'million_long',
+                    status TEXT NOT NULL DEFAULT 'serial',
+                    description TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    cover_path TEXT NOT NULL DEFAULT '',
+                    cover_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    chapter_count INTEGER NOT NULL DEFAULT 0,
+                    word_count INTEGER NOT NULL DEFAULT 0,
+                    latest_chapter_title TEXT NOT NULL DEFAULT '',
+                    latest_chapter_rel_path TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS novel_chapters (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                     book_id TEXT NOT NULL REFERENCES novels(book_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    volume_name TEXT DEFAULT '第一卷',
+                    rel_path TEXT NOT NULL,
+                    volume_name TEXT NOT NULL DEFAULT '第一卷',
+                    volume_order INTEGER NOT NULL DEFAULT 0,
+                    chapter_order INTEGER NOT NULL DEFAULT 0,
                     chapter_file TEXT NOT NULL,
-                    chapter_title TEXT DEFAULT '',
-                    chapter_order INTEGER DEFAULT 0,
-                    word_count INTEGER DEFAULT 0,
-                    updated_at REAL,
-                    UNIQUE(book_id, chapter_file)
+                    title TEXT NOT NULL DEFAULT '',
+                    word_count INTEGER NOT NULL DEFAULT 0,
+                    file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    content_sha256 TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY(book_id, rel_path)
                 );
-
-                CREATE TABLE IF NOT EXISTS series (
-                    series_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    subtitle TEXT DEFAULT '',
-                    author TEXT DEFAULT 'Antigravity × ChatGPT',
-                    era TEXT DEFAULT '大唐',
-                    tags_json TEXT DEFAULT '[]',
-                    cover_image TEXT DEFAULT '',
-                    hero_image TEXT DEFAULT '',
-                    heat_score TEXT DEFAULT '289.6万',
-                    description TEXT DEFAULT '',
-                    chatgpt_thread_url TEXT DEFAULT '',
-                    source_book_id TEXT DEFAULT NULL REFERENCES novels(book_id) ON DELETE SET NULL ON UPDATE CASCADE,
-                    owner_username TEXT DEFAULT 'admin' REFERENCES users(username) ON UPDATE CASCADE,
-                    updated_at REAL
-                );
-
-                CREATE TABLE IF NOT EXISTS volumes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    series_id TEXT NOT NULL REFERENCES series(series_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    volume_number INTEGER NOT NULL,
-                    vol_dir TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    subtitle TEXT DEFAULT '',
-                    summary TEXT DEFAULT '',
-                    planned_pages INTEGER DEFAULT 22,
-                    completed_pages INTEGER DEFAULT 0,
-                    status TEXT DEFAULT 'pending',
-                    bgm_mood TEXT DEFAULT 'winter_lullaby',
-                    updated_at REAL,
-                    UNIQUE(series_id, volume_number)
-                );
-
-                CREATE TABLE IF NOT EXISTS pages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    series_id TEXT NOT NULL,
-                    volume_number INTEGER NOT NULL,
-                    page_number INTEGER NOT NULL,
-                    title TEXT DEFAULT '',
-                    narration TEXT DEFAULT '',
-                    dialogue TEXT DEFAULT '',
-                    prompt TEXT DEFAULT '',
-                    image_rel_path TEXT DEFAULT '',
-                    has_image INTEGER DEFAULT 0,
-                    motion_config_json TEXT DEFAULT '{}',
-                    bubbles_json TEXT DEFAULT '[]',
-                    UNIQUE(series_id, volume_number, page_number),
-                    FOREIGN KEY(series_id, volume_number) REFERENCES volumes(series_id, volume_number) ON DELETE CASCADE ON UPDATE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS bookshelf (
-                    username TEXT NOT NULL DEFAULT 'admin' REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-                    series_id TEXT NOT NULL REFERENCES series(series_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    added_at REAL,
-                    last_read_volume INTEGER DEFAULT 1,
-                    last_read_page INTEGER DEFAULT 1,
-                    PRIMARY KEY(username, series_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS reading_progress (
-                    username TEXT NOT NULL DEFAULT 'admin' REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-                    series_id TEXT NOT NULL REFERENCES series(series_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    volume_number INTEGER NOT NULL,
-                    page_number INTEGER NOT NULL,
-                    read_mode TEXT DEFAULT 'dynamic',
-                    updated_at REAL,
-                    PRIMARY KEY(username, series_id, volume_number)
-                );
-
-                CREATE TABLE IF NOT EXISTS novel_comic_links (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    book_id TEXT NOT NULL REFERENCES novels(book_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    series_id TEXT NOT NULL REFERENCES series(series_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    volume_number INTEGER DEFAULT 1,
-                    chapter_file TEXT DEFAULT '',
-                    relation_type TEXT DEFAULT 'adaptation',
-                    created_by TEXT DEFAULT 'admin' REFERENCES users(username) ON UPDATE CASCADE,
-                    created_at REAL,
-                    UNIQUE(book_id, series_id, volume_number)
-                );
+                CREATE INDEX IF NOT EXISTS idx_novel_chapters_book_order
+                    ON novel_chapters(book_id, volume_order, chapter_order);
+                CREATE INDEX IF NOT EXISTS idx_novel_chapters_book_file
+                    ON novel_chapters(book_id, chapter_file);
 
                 CREATE TABLE IF NOT EXISTS novel_bookshelf (
-                    username TEXT NOT NULL DEFAULT 'admin' REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-                    book_id TEXT NOT NULL REFERENCES novels(book_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    added_at REAL,
-                    last_read_chapter TEXT DEFAULT '',
-                    last_read_percent INTEGER DEFAULT 0,
-                    last_char_offset INTEGER DEFAULT 0,
-                    last_read_at REAL DEFAULT 0,
-                    PRIMARY KEY(username, book_id)
+                    book_id TEXT PRIMARY KEY REFERENCES novels(book_id) ON DELETE CASCADE ON UPDATE CASCADE,
+                    in_bookshelf INTEGER NOT NULL DEFAULT 1,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    read_status TEXT NOT NULL DEFAULT 'reading',
+                    added_at REAL NOT NULL DEFAULT 0,
+                    last_opened_at REAL NOT NULL DEFAULT 0,
+                    last_read_rel_path TEXT NOT NULL DEFAULT '',
+                    last_read_percent INTEGER NOT NULL DEFAULT 0,
+                    last_char_offset INTEGER NOT NULL DEFAULT 0,
+                    last_scroll_ratio REAL NOT NULL DEFAULT 0.0,
+                    last_read_at REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS novel_chapter_progress (
-                    username TEXT NOT NULL DEFAULT 'admin' REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
                     book_id TEXT NOT NULL REFERENCES novels(book_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    chapter_file TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
                     read_percent INTEGER NOT NULL DEFAULT 0,
                     char_offset INTEGER NOT NULL DEFAULT 0,
                     scroll_ratio REAL NOT NULL DEFAULT 0.0,
                     updated_at REAL NOT NULL DEFAULT 0,
-                    PRIMARY KEY(username, book_id, chapter_file)
+                    PRIMARY KEY(book_id, rel_path)
                 );
 
-                CREATE TABLE IF NOT EXISTS creation_tasks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    series_id TEXT NOT NULL REFERENCES series(series_id) ON DELETE CASCADE ON UPDATE CASCADE,
-                    volume_number INTEGER NOT NULL,
-                    workspace_path TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    total_pages INTEGER DEFAULT 22,
-                    completed_pages INTEGER DEFAULT 0,
-                    message TEXT DEFAULT '',
-                    started_at REAL,
-                    completed_at REAL
+                CREATE TABLE IF NOT EXISTS writing_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    book_id TEXT NOT NULL,
+                    workflow TEXT NOT NULL DEFAULT 'serial',
+                    engine TEXT NOT NULL DEFAULT 'deepseek',
+                    model TEXT NOT NULL DEFAULT '',
+                    effort TEXT NOT NULL DEFAULT 'medium',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    stage TEXT NOT NULL DEFAULT '',
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    chapter_count INTEGER NOT NULL DEFAULT 1,
+                    prompt TEXT NOT NULL DEFAULT '',
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    logs_json TEXT NOT NULL DEFAULT '[]',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT NOT NULL DEFAULT '',
+                    resume_state_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
                 );
+                CREATE INDEX IF NOT EXISTS idx_writing_tasks_book_status
+                    ON writing_tasks(book_id, status, updated_at DESC);
 
-                CREATE TABLE IF NOT EXISTS notifications (
+                CREATE TABLE IF NOT EXISTS chapter_revisions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    channel TEXT DEFAULT 'comic',
-                    title TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    book_id TEXT DEFAULT '',
-                    series_id TEXT DEFAULT '',
-                    volume_number INTEGER DEFAULT 0,
-                    target_username TEXT DEFAULT '',
-                    is_read INTEGER DEFAULT 0,
-                    created_at REAL
+                    book_id TEXT NOT NULL REFERENCES novels(book_id) ON DELETE CASCADE ON UPDATE CASCADE,
+                    rel_path TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    note TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL DEFAULT '',
+                    word_count INTEGER NOT NULL DEFAULT 0,
+                    content_sha256 TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL DEFAULT 0
                 );
+                CREATE INDEX IF NOT EXISTS idx_chapter_revisions_lookup
+                    ON chapter_revisions(book_id, rel_path, created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS deleted_tombstones (
+                    trash_id TEXT PRIMARY KEY,
                     entity_type TEXT NOT NULL,
-                    entity_id TEXT NOT NULL,
-                    deleted_at REAL NOT NULL,
-                    PRIMARY KEY(entity_type, entity_id)
+                    book_id TEXT NOT NULL DEFAULT '',
+                    rel_path TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    trash_path TEXT NOT NULL DEFAULT '',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    deleted_at REAL NOT NULL DEFAULT 0
                 );
+                CREATE INDEX IF NOT EXISTS idx_deleted_tombstones_book
+                    ON deleted_tombstones(book_id, deleted_at DESC);
                 """
             )
-            _ensure_default_admin(conn)
-            _migrate_legacy_user_tables(conn)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_progress_resume ON reading_progress"
-                         "(username, series_id, updated_at DESC, volume_number DESC)")
-
-            # Backward-compatible column upgrades
-            pcols = [r["name"] for r in conn.execute("PRAGMA table_info(pages)").fetchall()]
-            if "bubbles_json" not in pcols:
-                conn.execute("ALTER TABLE pages ADD COLUMN bubbles_json TEXT DEFAULT '[]'")
-            scols = [r["name"] for r in conn.execute("PRAGMA table_info(series)").fetchall()]
-            if "chatgpt_thread_url" not in scols:
-                conn.execute("ALTER TABLE series ADD COLUMN chatgpt_thread_url TEXT DEFAULT ''")
-            if "source_book_id" not in scols:
-                conn.execute("ALTER TABLE series ADD COLUMN source_book_id TEXT DEFAULT NULL")
-            if "owner_username" not in scols:
-                conn.execute("ALTER TABLE series ADD COLUMN owner_username TEXT DEFAULT 'admin'")
-            ncols = [r["name"] for r in conn.execute("PRAGMA table_info(notifications)").fetchall()]
-            if "channel" not in ncols:
-                conn.execute("ALTER TABLE notifications ADD COLUMN channel TEXT DEFAULT 'comic'")
-            if "book_id" not in ncols:
-                conn.execute("ALTER TABLE notifications ADD COLUMN book_id TEXT DEFAULT ''")
-            if "target_username" not in ncols:
-                conn.execute("ALTER TABLE notifications ADD COLUMN target_username TEXT DEFAULT ''")
-            nbcols = [r["name"] for r in conn.execute("PRAGMA table_info(novel_bookshelf)").fetchall()]
-            if "last_read_percent" not in nbcols:
-                conn.execute("ALTER TABLE novel_bookshelf ADD COLUMN last_read_percent INTEGER DEFAULT 0")
-            if "last_char_offset" not in nbcols:
-                conn.execute("ALTER TABLE novel_bookshelf ADD COLUMN last_char_offset INTEGER DEFAULT 0")
-            if "last_read_at" not in nbcols:
-                conn.execute("ALTER TABLE novel_bookshelf ADD COLUMN last_read_at REAL DEFAULT 0")
-
-            # Clean any legacy orphan FK rows caused by external/pre-migration tools
-            allowed_fk_tables = {"novel_chapters", "volumes", "pages", "bookshelf", "novel_bookshelf", "novel_chapter_progress", "reading_progress", "novel_comic_links", "creation_tasks"}
-            for fk_row in conn.execute("PRAGMA foreign_key_check").fetchall():
-                tbl_name, row_id = fk_row[0], fk_row[1]
-                if tbl_name in allowed_fk_tables:
-                    conn.execute(f"DELETE FROM {tbl_name} WHERE rowid = ?", (row_id,))
-
             conn.commit()
-        finally:
-            conn.close()
-
-    sync_novels_from_disk()
+    mark_interrupted_tasks_on_startup()
 
 
-def _tiny_file_sig(path: Path) -> Optional[tuple[int, int, str]]:
-    """Stat + sha256 digest for small JSON metadata files so same-ms/same-size edits are always detected."""
-    try:
-        if not path.is_file():
-            return None
-        st = path.stat()
-        raw = path.read_bytes() if st.st_size <= 512 * 1024 else b""
-        digest = hashlib.sha256(raw).hexdigest() if raw else ""
-        return (st.st_mtime_ns, st.st_size, digest)
-    except OSError:
-        return None
+def get_meta(key: str, default: str = "") -> str:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT value FROM meta_kv WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
 
 
-def _file_stat_sig(path: Path) -> Optional[tuple[int, int]]:
-    try:
-        if not path.is_file():
-            return None
-        st = path.stat()
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
+def set_meta(key: str, value: str) -> None:
+    now = time.time()
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        conn.execute(
+            "INSERT INTO meta_kv(key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (key, value, now),
+        )
 
 
-def sync_novels_from_disk(*, force: bool = False) -> bool:
-    """Fingerprint-driven scan of NOVELS_DIR into unified novels + novel_chapters (I/O outside DB lock)."""
-    if not NOVELS_DIR.exists():
-        return False
+def sync_novels_from_disk(force: bool = False, books_root: Optional[Path] = None) -> dict[str, int]:
+    """增量扫描小说目录入库：仅在 (file_mtime_ns, file_size) 变化时重读正文计算字数与 SHA-256。"""
+    root = (books_root or NOVELS_DIR).resolve()
+    cache_key = f"{DB_PATH}::{root}"
+    now = time.time()
+    if not force:
+        with _SYNC_CACHE_LOCK:
+            last_ts = _LAST_SYNC_TS.get(cache_key, 0.0)
+            if (now - last_ts) < 2.0:
+                return {"books": 0, "chapters_rehashed": 0, "skipped": 1}
 
-    cache_key = (str(DB_PATH), str(NOVELS_DIR))
-    prev_fps = _NOVEL_FINGERPRINTS.get(cache_key)
+    stats = {"books": 0, "chapters_rehashed": 0, "chapters_cached": 0, "skipped": 0}
+    if not root.is_dir():
+        return stats
 
-    # Phase 1: Disk stat + content reading OUTSIDE _DB_LOCK and SQLite write transactions.
-    new_fps: dict[str, Any] = {}
-    scanned_books: list[dict[str, Any]] = []
-    try:
-        book_dirs = sorted(NOVELS_DIR.iterdir())
-    except OSError:
-        return False
+    with _DB_LOCK, closing(get_conn()) as conn:
+        disk_book_ids: set[str] = set()
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            # 确认是小说目录（含 00_设定集 或 01_正文）
+            if not ((entry / "00_设定集").is_dir() or (entry / "01_正文").is_dir()):
+                continue
+            book_id = entry.name
+            disk_book_ids.add(book_id)
+            stats["books"] += 1
 
-    for bdir in book_dirs:
-        if not bdir.is_dir() or bdir.name.startswith("."):
-            continue
-        book_id = bdir.name
-        meta_file = bdir / "00_设定集" / "book.json"
-        chapters_dir = bdir / "01_正文"
-        ch_entries: list[tuple[Path, str, int, int, float]] = []
-        if chapters_dir.exists():
-            try:
-                for f in sorted(chapters_dir.rglob("*.md")):
+            meta = _read_book_meta(entry, book_id)
+            cover_path, cover_mtime = _pick_book_cover(entry)
+            chapters_root = entry / "01_正文"
+            custom_vols, custom_chaps = _read_custom_order(chapters_root) if chapters_root.is_dir() else ([], [])
+            vol_rank = {v: idx for idx, v in enumerate(custom_vols)}
+            chap_rank = {rp: idx for idx, rp in enumerate(custom_chaps)}
+
+            # 取出该书已有章节缓存，以 (file_mtime_ns, file_size) 实现零读盘跳过
+            existing_rows = conn.execute(
+                """
+                SELECT rel_path, title, word_count, file_mtime_ns, file_size, content_sha256, updated_at
+                FROM novel_chapters
+                WHERE book_id = ?
+                """,
+                (book_id,),
+            ).fetchall()
+            existing_map: dict[str, dict[str, Any]] = {r["rel_path"]: dict(r) for r in existing_rows}
+
+            disk_files: list[tuple[str, str, Path]] = []
+            if chapters_root.is_dir():
+                for p in chapters_root.rglob("*.md"):
+                    if not p.is_file():
+                        continue
                     try:
-                        rel = f.relative_to(chapters_dir)
+                        rel = p.relative_to(chapters_root)
                     except ValueError:
                         continue
                     if any(part.startswith(".") for part in rel.parts):
                         continue
-                    try:
-                        st = f.stat()
-                    except OSError:
-                        continue
-                    ch_entries.append((f, rel.as_posix(), st.st_mtime_ns, st.st_size, st.st_mtime))
+                    rel_posix = rel.as_posix()
+                    vol_name = rel.parts[0] if len(rel.parts) > 1 else "第一卷"
+                    disk_files.append((rel_posix, vol_name, p))
+
+            # 先按卷排序（尊重 .chapter-order.json 自定义卷序），再按卷内章节顺序
+            vol_names = sorted(
+                {v for _, v, _ in disk_files},
+                key=lambda v: (0, vol_rank[v], v) if v in vol_rank else (1, _extract_volume_order(v)[0], v),
+            )
+            vol_order_map = {v: idx + 1 for idx, v in enumerate(vol_names)}
+            grouped: dict[str, list[tuple[str, Path]]] = {}
+            for rel_posix, vol_name, p in disk_files:
+                grouped.setdefault(vol_name, []).append((rel_posix, p))
+
+            ordered_chapters: list[tuple[str, str, int, int, Path]] = []
+            global_seq = 0
+            for vol_name in vol_names:
+                v_ord = vol_order_map[vol_name]
+                items = grouped.get(vol_name, [])
+
+                def _chap_sort_key(item: tuple[str, Path]) -> tuple[int, int, int, str]:
+                    rp, path_obj = item
+                    if rp in chap_rank:
+                        return (0, chap_rank[rp], 0, rp)
+                    c_num, c_stem = _extract_chapter_order(path_obj.name)
+                    return (1, 0, c_num, c_stem)
+
+                items.sort(key=_chap_sort_key)
+                for rel_posix, p in items:
+                    global_seq += 1
+                    ordered_chapters.append((rel_posix, vol_name, v_ord, global_seq, p))
+
+            total_words = 0
+            latest_title = ""
+            latest_rel = ""
+            max_mtime_sec = 0.0
+            try:
+                max_mtime_sec = entry.stat().st_mtime
             except OSError:
-                pass
-        meta_sig = _tiny_file_sig(meta_file)
-        fp = (meta_sig, tuple((rel, mns, sz) for _, rel, mns, sz, _ in ch_entries))
-        new_fps[book_id] = fp
+                max_mtime_sec = now
 
-        if not force and prev_fps is not None and prev_fps.get(book_id) == fp:
-            continue
-
-        meta: dict[str, Any] = {}
-        max_mtime = 0.0
-        try:
-            max_mtime = max(max_mtime, bdir.stat().st_mtime)
-        except OSError:
-            pass
-        if meta_file.exists():
-            try:
-                max_mtime = max(max_mtime, meta_file.stat().st_mtime)
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except Exception:
-                meta = {}
-        chapters_prepared: list[tuple[str, str, str, int, int, float]] = []
-        for idx, (cf, _rel, _mns, _sz, ch_mtime) in enumerate(ch_entries, start=1):
-            max_mtime = max(max_mtime, ch_mtime)
-            try:
-                text = cf.read_text(encoding="utf-8", errors="ignore")
-            except Exception:
-                text = ""
-            wcount = len(text.strip())
-            vol_name = cf.parent.name if cf.parent.name != "01_正文" else "第一卷"
-            ctitle = cf.stem.replace("_", " ")
-            chapters_prepared.append((vol_name, cf.name, ctitle, idx, wcount, ch_mtime))
-        scanned_books.append(
-            {
-                "book_id": book_id,
-                "meta": meta,
-                "max_mtime": max_mtime or time.time(),
-                "chapters": chapters_prepared,
-            }
-        )
-
-    if not force and prev_fps is not None and not scanned_books and set(new_fps) == set(prev_fps):
-        return False
-
-    # Phase 2: Short BEGIN IMMEDIATE write transaction inside _DB_LOCK.
-    any_changed = False
-    now = time.time()
-    with _DB_LOCK:
-        conn = get_conn()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            _ensure_default_admin(conn)
-            novel_tombs = {
-                r["entity_id"]: float(r["deleted_at"] or 0.0)
-                for r in conn.execute("SELECT entity_id, deleted_at FROM deleted_tombstones WHERE entity_type = 'novel'").fetchall()
-            }
-            chapter_tombs = {
-                r["entity_id"]: float(r["deleted_at"] or 0.0)
-                for r in conn.execute("SELECT entity_id, deleted_at FROM deleted_tombstones WHERE entity_type = 'novel_chapter'").fetchall()
-            }
-            for item in scanned_books:
-                book_id = item["book_id"]
-                book_mtime = float(item["max_mtime"])
-                if book_mtime <= novel_tombs.get(book_id, 0.0):
+            seen_rels: set[str] = set()
+            upserts: list[tuple[Any, ...]] = []
+            for rel_posix, vol_name, v_ord, c_ord, p in ordered_chapters:
+                seen_rels.add(rel_posix)
+                try:
+                    st = p.stat()
+                except OSError as exc:
+                    SCAN_ERRORS[f"{book_id}/{rel_posix}"] = str(exc)
                     continue
-                meta = item["meta"]
-                active_chapters = [
-                    ch for ch in item["chapters"]
-                    if ch[5] > chapter_tombs.get(f"{book_id}::{ch[1]}", 0.0)
-                ]
-                total_words = sum(ch[4] for ch in active_chapters)
+                mtime_ns = int(st.st_mtime_ns)
+                fsize = int(st.st_size)
+                mtime_sec = float(st.st_mtime)
+                if mtime_sec > max_mtime_sec:
+                    max_mtime_sec = mtime_sec
+
+                cached = existing_map.get(rel_posix)
+                if (
+                    cached is not None
+                    and int(cached["file_mtime_ns"]) == mtime_ns
+                    and int(cached["file_size"]) == fsize
+                    and cached["content_sha256"]
+                ):
+                    title = str(cached["title"] or "")
+                    wcount = int(cached["word_count"] or 0)
+                    sha = str(cached["content_sha256"])
+                    stats["chapters_cached"] += 1
+                else:
+                    try:
+                        raw_bytes = p.read_bytes()
+                        text = raw_bytes.decode("utf-8", errors="ignore")
+                    except OSError as exc:
+                        SCAN_ERRORS[f"{book_id}/{rel_posix}"] = str(exc)
+                        continue
+                    sha = hashlib.sha256(raw_bytes).hexdigest()
+                    wcount = _count_clean_words(text)
+                    title = _extract_chapter_title(text, p.name)
+                    stats["chapters_rehashed"] += 1
+
+                total_words += wcount
+                latest_title = title
+                latest_rel = rel_posix
+                upserts.append((
+                    book_id, rel_posix, vol_name, v_ord, c_ord,
+                    p.name, title, wcount, mtime_ns, fsize, sha, mtime_sec,
+                ))
+
+            with conn:
                 conn.execute(
                     """
-                    INSERT INTO novels(book_id, title, author, genre, novel_type, description, chapter_count, word_count, owner_username, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admin', ?)
+                    INSERT INTO novels(
+                        book_id, title, author, genre, novel_type, status, description,
+                        tags_json, cover_path, cover_mtime_ns, chapter_count, word_count,
+                        latest_chapter_title, latest_chapter_rel_path, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(book_id) DO UPDATE SET
-                        title=excluded.title,
-                        author=excluded.author,
-                        genre=excluded.genre,
-                        novel_type=excluded.novel_type,
-                        description=CASE WHEN excluded.description != '' THEN excluded.description ELSE novels.description END,
-                        chapter_count=excluded.chapter_count,
-                        word_count=excluded.word_count,
-                        updated_at=CASE
-                            WHEN novels.title != excluded.title
-                              OR novels.author != excluded.author
-                              OR novels.genre != excluded.genre
-                              OR novels.novel_type != excluded.novel_type
-                              OR (excluded.description != '' AND novels.description != excluded.description)
-                              OR novels.chapter_count != excluded.chapter_count
-                              OR novels.word_count != excluded.word_count
-                              OR COALESCE(novels.updated_at, 0) < excluded.updated_at
-                            THEN MAX(COALESCE(novels.updated_at, 0), excluded.updated_at)
-                            ELSE novels.updated_at
-                        END
+                        title = excluded.title,
+                        author = excluded.author,
+                        genre = excluded.genre,
+                        novel_type = excluded.novel_type,
+                        status = excluded.status,
+                        description = excluded.description,
+                        tags_json = excluded.tags_json,
+                        cover_path = excluded.cover_path,
+                        cover_mtime_ns = excluded.cover_mtime_ns,
+                        chapter_count = excluded.chapter_count,
+                        word_count = excluded.word_count,
+                        latest_chapter_title = excluded.latest_chapter_title,
+                        latest_chapter_rel_path = excluded.latest_chapter_rel_path,
+                        updated_at = excluded.updated_at
                     """,
                     (
                         book_id,
-                        meta.get("title", book_id),
-                        meta.get("author", "作者"),
-                        meta.get("genre", "科幻修真 / 网文"),
-                        meta.get("novel_type", "million_long"),
-                        meta.get("description", ""),
-                        len(active_chapters),
+                        meta["title"],
+                        meta["author"],
+                        meta["genre"],
+                        meta["novel_type"],
+                        meta["status"],
+                        meta["description"],
+                        json.dumps(meta["tags"], ensure_ascii=False),
+                        cover_path,
+                        cover_mtime,
+                        len(upserts),
                         total_words,
-                        book_mtime,
+                        latest_title,
+                        latest_rel,
+                        max_mtime_sec,
                     ),
                 )
-                for vol_name, ch_file, ctitle, idx, wcount, ch_mtime in active_chapters:
-                    conn.execute(
+                if upserts:
+                    conn.executemany(
                         """
-                        INSERT INTO novel_chapters(book_id, volume_name, chapter_file, chapter_title, chapter_order, word_count, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(book_id, chapter_file) DO UPDATE SET
-                            volume_name=excluded.volume_name,
-                            chapter_title=excluded.chapter_title,
-                            chapter_order=excluded.chapter_order,
-                            word_count=excluded.word_count,
-                            updated_at=MAX(COALESCE(novel_chapters.updated_at, 0), excluded.updated_at)
+                        INSERT INTO novel_chapters(
+                            book_id, rel_path, volume_name, volume_order, chapter_order,
+                            chapter_file, title, word_count, file_mtime_ns, file_size,
+                            content_sha256, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(book_id, rel_path) DO UPDATE SET
+                            volume_name = excluded.volume_name,
+                            volume_order = excluded.volume_order,
+                            chapter_order = excluded.chapter_order,
+                            chapter_file = excluded.chapter_file,
+                            title = excluded.title,
+                            word_count = excluded.word_count,
+                            file_mtime_ns = excluded.file_mtime_ns,
+                            file_size = excluded.file_size,
+                            content_sha256 = excluded.content_sha256,
+                            updated_at = excluded.updated_at
                         """,
-                        (book_id, vol_name, ch_file, ctitle, idx, wcount, ch_mtime),
+                        upserts,
                     )
-                any_changed = True
-            # Keep the initial admin shelf, but never re-add a novel explicitly removed from it.
-            if not conn.execute("SELECT 1 FROM novel_bookshelf WHERE username = 'admin' LIMIT 1").fetchone():
-                _seed_novel_bookshelf(conn, "admin", now)
-            conn.commit()
-            _NOVEL_FINGERPRINTS[cache_key] = new_fps
-        finally:
-            conn.close()
-    return any_changed
-
-
-def _series_fingerprint(series_dir: Path, outline_path: Path, outline: dict[str, Any]) -> tuple[Any, ...]:
-    outline_sig = _tiny_file_sig(outline_path)
-    covers_sig = tuple((name, _file_stat_sig(series_dir / name)) for name in ("cover.webp", "cover.png"))
-    vols_sig = []
-    for vol_meta in outline.get("volumes", []):
-        if not isinstance(vol_meta, dict) or "volume" not in vol_meta:
-            continue
-        vol_num = int(vol_meta["volume"])
-        vname = vol_meta.get("vol_dir") or f"vol_{vol_num:02d}"
-        vol_dir = series_dir / vname
-        if not vol_dir.is_dir():
-            vols_sig.append((vol_num, vname, None))
-            continue
-        ptr_sig = _tiny_file_sig(vol_dir / ACTIVE_EDITION)
-        pol_sig = _file_stat_sig(vol_dir / POLICY)
-        man_sig = _tiny_file_sig(vol_dir / MANIFEST)
-        st_sig = _tiny_file_sig(vol_dir / "status.json")
-        sc_sig = _tiny_file_sig(vol_dir / "script.json")
-        # Include edition dir files if active-edition pointer exists
-        ed_sig = None
-        if ptr_sig is not None:
-            try:
-                ptr = load_json(vol_dir / ACTIVE_EDITION)
-                ed_entries = []
-                for ed_name in (ptr.get("edition"), ptr.get("previous")):
-                    if isinstance(ed_name, str) and ed_name:
-                        ed_dir = vol_dir / ed_name
-                        if ed_dir.is_dir():
-                            ed_entries.append(
-                                (
-                                    ed_name,
-                                    _tiny_file_sig(ed_dir / MANIFEST),
-                                    _tiny_file_sig(ed_dir / "script.json"),
-                                    _tiny_file_sig(ed_dir / "story.md"),
-                                    tuple(
-                                        (p.name, p.stat().st_mtime_ns, p.stat().st_size)
-                                        for p in sorted(ed_dir.iterdir())
-                                        if p.is_file() and not p.name.startswith(".")
-                                    ),
-                                )
-                            )
-                ed_sig = tuple(ed_entries)
-            except Exception:
-                ed_sig = ("err",)
-        pages_sig = tuple(
-            (p.name, p.stat().st_mtime_ns, p.stat().st_size)
-            for p in sorted(vol_dir.iterdir())
-            if p.is_file() and p.name.lower().startswith("page_")
-        )
-        vols_sig.append((vol_num, vname, ptr_sig, pol_sig, man_sig, st_sig, sc_sig, ed_sig, pages_sig))
-    return (outline_sig, covers_sig, tuple(vols_sig))
-
-
-def _scan_single_series(series_dir: Path, outline_path: Path, outline: dict[str, Any]) -> dict[str, Any]:
-    """Read all metadata & volume state for a single series from disk (pure I/O, no DB access)."""
-    series_id = str(outline.get("series_id") or series_dir.name)
-    series_max_mtime = outline_path.stat().st_mtime
-
-    first_page_rel = ""
-    cover_file = pick_cover(series_dir, outline, min_size=1025)
-    if cover_file is not None:
-        cst = cover_file.stat()
-        series_max_mtime = max(series_max_mtime, cst.st_mtime)
-        first_page_rel = f"/comics/{series_id}/{cover_file.name}?v={cst.st_mtime_ns}"
-    if not first_page_rel:
-        best_fp: tuple[tuple[int, int], Path] | None = None
-        for pname in ("page_01.webp", "page_01.png"):
-            pf = series_dir / "vol_01" / pname
-            if pf.is_file():
-                pst = pf.stat()
-                if pst.st_size > 1024:
-                    rank = (pst.st_mtime_ns, 1 if pname.endswith(".webp") else 0)
-                    if best_fp is None or rank > best_fp[0]:
-                        best_fp = (rank, pf)
-        if best_fp is not None:
-            pf = best_fp[1]
-            pst = pf.stat()
-            series_max_mtime = max(series_max_mtime, pst.st_mtime)
-            first_page_rel = f"/comics/{series_id}/vol_01/{pf.name}?v={pst.st_mtime_ns}"
-
-    cover_img = first_page_rel or outline.get("cover_image") or "/design-refs/ui_mockup.png"
-    hero_img = outline.get("hero_image") or "/design-refs/ui_mockup.png"
-    thread_url = outline.get("chatgpt_thread_url", "")
-    raw_source_book = (outline.get("source_book_id") or "").strip() or None
-    owner_user = (outline.get("owner_username") or "admin").strip() or "admin"
-
-    volumes_prepared: list[dict[str, Any]] = []
-    for vol_meta in outline.get("volumes", []):
-        vol_num = int(vol_meta["volume"])
-        vol_dir_name = vol_meta.get("vol_dir") or f"vol_{vol_num:02d}"
-        vol_dir = series_dir / vol_dir_name
-        planned_pages = int(vol_meta.get("planned_pages", 22))
-        vol_title = vol_meta.get("title", f"第{vol_num}卷")
-        vol_summary = vol_meta.get("summary", "")
-        vol_max_mtime = outline_path.stat().st_mtime
-
-        edition = active_edition(vol_dir, planned_pages)
-        content_dir = edition[0] if edition else vol_dir
-        url_prefix = f"/comics/{series_id}/{content_dir.relative_to(series_dir).as_posix()}"
-        script_path = content_dir / "script.json"
-        status_path = vol_dir / "status.json"
-
-        for mf in (vol_dir / ACTIVE_EDITION, vol_dir / MANIFEST, status_path, script_path):
-            if mf.is_file():
-                vol_max_mtime = max(vol_max_mtime, mf.stat().st_mtime)
-
-        page_files_map: dict[int, Path] = {}
-        page_ranks: dict[int, tuple[int, int]] = {}
-        if vol_dir.exists():
-            for pattern in ("page_*.webp", "page_*.png"):
-                for f in sorted(vol_dir.glob(pattern)):
-                    st = f.stat()
-                    if st.st_size > 1024:
-                        try:
-                            pidx = int(f.stem.replace("page_", ""))
-                        except ValueError:
-                            continue
-                        rank = (st.st_mtime_ns, 1 if f.suffix.lower() == ".webp" else 0)
-                        if pidx not in page_ranks or rank > page_ranks[pidx]:
-                            page_ranks[pidx] = rank
-                            page_files_map[pidx] = f
-                            vol_max_mtime = max(vol_max_mtime, st.st_mtime)
-
-        gated_publication = edition is not None or (vol_dir / POLICY).is_file()
-        if edition:
-            page_files_map = edition[1]
-            for pf in page_files_map.values():
-                if pf.is_file():
-                    vol_max_mtime = max(vol_max_mtime, pf.stat().st_mtime)
-        elif gated_publication:
-            page_files_map = published_files(vol_dir, planned_pages)
-            for pf in page_files_map.values():
-                if pf.is_file():
-                    vol_max_mtime = max(vol_max_mtime, pf.stat().st_mtime)
-
-        completed_pages = len(page_files_map)
-        vol_status = "pending"
-        if status_path.exists():
-            try:
-                st_data = json.loads(status_path.read_text(encoding="utf-8"))
-                vol_status = st_data.get("status", "pending")
-            except Exception:
-                pass
-        elif completed_pages >= planned_pages and planned_pages > 0:
-            vol_status = "completed"
-        elif completed_pages > 0 or script_path.exists():
-            vol_status = "in_progress"
-
-        if gated_publication:
-            vol_status = "completed" if page_files_map else ("pending" if vol_status == "pending" else "in_progress")
-
-        bgm_mood = "winter_lullaby"
-        pages_data: list[dict[str, Any]] = []
-        if script_path.exists() and (page_files_map or not gated_publication):
-            try:
-                script = json.loads(script_path.read_text(encoding="utf-8"))
-                bgm_mood = script.get("bgm_mood", bgm_mood)
-                planned_pages = int(script.get("total_pages", planned_pages))
-                pages_data = script.get("pages", [])
-            except Exception:
-                pages_data = []
-
-        pages_prepared: list[dict[str, Any]] = []
-        known_pages: set[int] = set()
-        for p in pages_data:
-            p_num = int(p["page"])
-            known_pages.add(p_num)
-            img_name = p.get("image") or f"page_{p_num:02d}.png"
-            stem = Path(img_name).stem
-            resolved_file = page_files_map.get(p_num) if gated_publication else None
-            if not gated_publication:
-                # Prefer newest mtime among script-named / .webp / .png variants
-                best_cand: tuple[tuple[int, int], Path] | None = None
-                for cand_name in dict.fromkeys((img_name, f"{stem}.webp", f"{stem}.png")):
-                    cand = vol_dir / cand_name
-                    if cand.is_file():
-                        cst = cand.stat()
-                        if cst.st_size > 1024:
-                            rank = (cst.st_mtime_ns, 1 if cand.suffix.lower() == ".webp" else 0)
-                            if best_cand is None or rank > best_cand[0]:
-                                best_cand = (rank, cand)
-                if best_cand is not None:
-                    resolved_file = best_cand[1]
-            has_img = 1 if resolved_file is not None else 0
-            rel_url = f"{url_prefix}/{resolved_file.name}" if resolved_file else ""
-            pages_prepared.append(
-                {
-                    "page_number": p_num,
-                    "title": p.get("title", f"第{p_num}幕"),
-                    "narration": p.get("narration", ""),
-                    "dialogue": p.get("dialogue", ""),
-                    "prompt": p.get("prompt", ""),
-                    "image_rel_path": rel_url,
-                    "has_image": has_img,
-                    "motion_config_json": json.dumps(p.get("motion_config", {}), ensure_ascii=False),
-                    "bubbles_json": json.dumps(p.get("bubbles", []), ensure_ascii=False),
-                    "standalone": False,
-                }
-            )
-
-        for p_num, img_file in sorted(page_files_map.items()):
-            if p_num not in known_pages:
-                rel_url = f"{url_prefix}/{img_file.name}"
-                default_motion = {
-                    "camera": "slow_zoom_in",
-                    "duration_ms": 6000,
-                    "particle_type": "snow" if vol_num == 1 else "dust_gold",
-                    "particle_density": 30,
-                    "light_effect": "lantern_flicker",
-                    "ambient_sound": "winter_wind",
-                    "parallax_depth": 18,
-                }
-                pages_prepared.append(
-                    {
-                        "page_number": p_num,
-                        "title": f"第{p_num}幕",
-                        "narration": "",
-                        "dialogue": "",
-                        "prompt": "",
-                        "image_rel_path": rel_url,
-                        "has_image": 1,
-                        "motion_config_json": json.dumps(default_motion, ensure_ascii=False),
-                        "bubbles_json": "[]",
-                        "standalone": True,
-                    }
-                )
-
-        series_max_mtime = max(series_max_mtime, vol_max_mtime)
-        volumes_prepared.append(
-            {
-                "volume_number": vol_num,
-                "vol_dir": vol_dir_name,
-                "title": vol_title,
-                "subtitle": vol_meta.get("subtitle", ""),
-                "summary": vol_summary,
-                "planned_pages": planned_pages,
-                "completed_pages": completed_pages,
-                "status": vol_status,
-                "bgm_mood": bgm_mood,
-                "updated_at": vol_max_mtime,
-                "has_edition": edition is not None,
-                "gated_publication": gated_publication,
-                "has_published_pages": bool(page_files_map),
-                "pages": pages_prepared,
-            }
-        )
-
-    return {
-        "dir_name": series_dir.name,
-        "series_id": series_id,
-        "outline": outline,
-        "cover_img": cover_img,
-        "hero_img": hero_img,
-        "thread_url": thread_url,
-        "raw_source_book": raw_source_book,
-        "owner_user": owner_user,
-        "updated_at": series_max_mtime,
-        "volumes": volumes_prepared,
-    }
-
-
-def sync_workspace_comics(*, force: bool = False) -> bool:
-    """Fingerprint-driven scan of JuQingChuangZuo/comics into SQLite + Redis (isolated per series, I/O outside lock)."""
-    if not COMICS_DIR.exists():
-        return False
-
-    cache_key = (str(DB_PATH), str(COMICS_DIR))
-    prev_fps = _COMIC_FINGERPRINTS.get(cache_key)
-    new_fps: dict[str, Any] = {}
-    prepared_series: list[tuple[str, Any, dict[str, Any]]] = []
-
-    try:
-        series_dirs = sorted(COMICS_DIR.iterdir())
-    except OSError:
-        return False
-
-    # Phase 1: Pure filesystem scan & validation OUTSIDE _DB_LOCK
-    for series_dir in series_dirs:
-        if not series_dir.is_dir() or series_dir.name.startswith("."):
-            continue
-        try:
-            assert_in_creation_workspace(series_dir)
-            outline_path = series_dir / "master_outline.json"
-            if not outline_path.exists():
-                continue
-            outline = json.loads(outline_path.read_text(encoding="utf-8-sig"))
-            if not isinstance(outline, dict):
-                raise ValueError("master_outline.json 必须为 JSON 对象")
-            fp = _series_fingerprint(series_dir, outline_path, outline)
-            new_fps[series_dir.name] = fp
-            if not force and prev_fps is not None and prev_fps.get(series_dir.name) == fp:
-                SCAN_ERRORS.pop(series_dir.name, None)
-                continue
-            bundle = _scan_single_series(series_dir, outline_path, outline)
-            prepared_series.append((series_dir.name, fp, bundle))
-            SCAN_ERRORS.pop(series_dir.name, None)
-        except Exception as exc:
-            SCAN_ERRORS[series_dir.name] = str(exc)[:200]
-            continue
-
-    if not force and prev_fps is not None and not prepared_series and set(new_fps) == set(prev_fps):
-        return False
-
-    # Phase 2: Short BEGIN IMMEDIATE transaction inside _DB_LOCK with per-series SAVEPOINT isolation
-    any_changed = False
-    now = time.time()
-    succeeded_fps = dict(prev_fps or {})
-    for gone in list(succeeded_fps):
-        if gone not in new_fps:
-            succeeded_fps.pop(gone, None)
-
-    with _DB_LOCK:
-        conn = get_conn()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            _ensure_default_admin(conn)
-            series_tombs = {
-                r["entity_id"]: float(r["deleted_at"] or 0.0)
-                for r in conn.execute("SELECT entity_id, deleted_at FROM deleted_tombstones WHERE entity_type = 'series'").fetchall()
-            }
-            for idx, (dir_name, fp, bundle) in enumerate(prepared_series):
-                series_id = bundle["series_id"]
-                series_mtime = float(bundle["updated_at"])
-                if series_mtime <= series_tombs.get(series_id, 0.0):
-                    succeeded_fps[dir_name] = fp
-                    continue
-                sp = f"sp_series_{idx}"
-                conn.execute(f"SAVEPOINT {sp}")
-                try:
-                    outline = bundle["outline"]
-                    raw_source_book = bundle["raw_source_book"]
-                    owner_user = bundle["owner_user"]
-                    is_new_series = conn.execute("SELECT 1 FROM series WHERE series_id = ?", (series_id,)).fetchone() is None
-                    if raw_source_book:
-                        bk_row = conn.execute("SELECT book_id FROM novels WHERE book_id = ?", (raw_source_book,)).fetchone()
-                        source_book_id = raw_source_book if bk_row else None
-                    else:
-                        source_book_id = None
-
-                    conn.execute(
-                        """
-                        INSERT INTO series(series_id, title, subtitle, author, era, tags_json, cover_image, hero_image, heat_score, description, chatgpt_thread_url, source_book_id, owner_username, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(series_id) DO UPDATE SET
-                            title=excluded.title,
-                            subtitle=excluded.subtitle,
-                            author=excluded.author,
-                            era=excluded.era,
-                            tags_json=excluded.tags_json,
-                            cover_image=CASE WHEN excluded.cover_image != '' THEN excluded.cover_image ELSE series.cover_image END,
-                            hero_image=CASE WHEN excluded.hero_image != '' THEN excluded.hero_image ELSE series.hero_image END,
-                            description=excluded.description,
-                            chatgpt_thread_url=CASE WHEN excluded.chatgpt_thread_url != '' THEN excluded.chatgpt_thread_url ELSE series.chatgpt_thread_url END,
-                            source_book_id=COALESCE(excluded.source_book_id, series.source_book_id),
-                            updated_at=MAX(COALESCE(series.updated_at, 0), excluded.updated_at)
-                        """,
-                        (
-                            series_id,
-                            outline.get("title", series_id),
-                            outline.get("subtitle", ""),
-                            outline.get("author", "Antigravity × ChatGPT"),
-                            outline.get("era", "大唐"),
-                            json.dumps(outline.get("tags", []), ensure_ascii=False),
-                            bundle["cover_img"],
-                            bundle["hero_img"],
-                            outline.get("heat_score", "289.6万"),
-                            outline.get("subtitle", ""),
-                            bundle["thread_url"],
-                            source_book_id,
-                            owner_user,
-                            series_mtime,
-                        ),
+                stale_rels = [rp for rp in existing_map if rp not in seen_rels]
+                if stale_rels:
+                    conn.executemany(
+                        "DELETE FROM novel_chapters WHERE book_id = ? AND rel_path = ?",
+                        [(book_id, rp) for rp in stale_rels],
                     )
 
-                    if source_book_id:
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO novel_comic_links(book_id, series_id, volume_number, chapter_file, relation_type, created_by, created_at)
-                            VALUES (?, ?, 1, ?, 'adaptation', ?, ?)
-                            """,
-                            (source_book_id, series_id, outline.get("source_chapter_file", ""), owner_user, series_mtime),
-                        )
-
-                    if is_new_series:
-                        off_tomb = conn.execute(
-                            "SELECT 1 FROM deleted_tombstones WHERE entity_type = 'bookshelf_off' AND entity_id = ?",
-                            (f"admin::{series_id}",),
-                        ).fetchone()
-                        if not off_tomb:
-                            conn.execute(
-                                "INSERT OR IGNORE INTO bookshelf(username, series_id, added_at, last_read_volume, last_read_page) VALUES ('admin', ?, ?, 1, 1)",
-                                (series_id, now),
-                            )
-
-                    for vol in bundle["volumes"]:
-                        vol_num = vol["volume_number"]
-                        planned_pages = vol["planned_pages"]
-                        if vol["has_edition"]:
-                            conn.execute(
-                                "DELETE FROM pages WHERE series_id=? AND volume_number=? AND (page_number<1 OR page_number>?)",
-                                (series_id, vol_num, planned_pages),
-                            )
-                        elif vol["gated_publication"] and not vol["has_published_pages"]:
-                            conn.execute("DELETE FROM pages WHERE series_id=? AND volume_number=?", (series_id, vol_num))
-
-                        conn.execute(
-                            """
-                            INSERT INTO volumes(series_id, volume_number, vol_dir, title, subtitle, summary, planned_pages, completed_pages, status, bgm_mood, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(series_id, volume_number) DO UPDATE SET
-                                vol_dir=excluded.vol_dir,
-                                title=excluded.title,
-                                subtitle=excluded.subtitle,
-                                summary=excluded.summary,
-                                planned_pages=excluded.planned_pages,
-                                completed_pages=excluded.completed_pages,
-                                status=excluded.status,
-                                bgm_mood=excluded.bgm_mood,
-                                updated_at=MAX(COALESCE(volumes.updated_at, 0), excluded.updated_at)
-                            """,
-                            (
-                                series_id,
-                                vol_num,
-                                vol["vol_dir"],
-                                vol["title"],
-                                vol["subtitle"],
-                                vol["summary"],
-                                planned_pages,
-                                vol["completed_pages"],
-                                vol["status"],
-                                vol["bgm_mood"],
-                                vol["updated_at"],
-                            ),
-                        )
-
-                        for p in vol["pages"]:
-                            if not p["standalone"]:
-                                conn.execute(
-                                    """
-                                    INSERT INTO pages(series_id, volume_number, page_number, title, narration, dialogue, prompt, image_rel_path, has_image, motion_config_json, bubbles_json)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    ON CONFLICT(series_id, volume_number, page_number) DO UPDATE SET
-                                        title=excluded.title,
-                                        narration=excluded.narration,
-                                        dialogue=excluded.dialogue,
-                                        prompt=excluded.prompt,
-                                        image_rel_path=excluded.image_rel_path,
-                                        has_image=excluded.has_image,
-                                        motion_config_json=excluded.motion_config_json,
-                                        bubbles_json=excluded.bubbles_json
-                                    """,
-                                    (
-                                        series_id,
-                                        vol_num,
-                                        p["page_number"],
-                                        p["title"],
-                                        p["narration"],
-                                        p["dialogue"],
-                                        p["prompt"],
-                                        p["image_rel_path"],
-                                        p["has_image"],
-                                        p["motion_config_json"],
-                                        p["bubbles_json"],
-                                    ),
-                                )
-                            else:
-                                conn.execute(
-                                    """
-                                    INSERT INTO pages(series_id, volume_number, page_number, title, narration, dialogue, prompt, image_rel_path, has_image, motion_config_json)
-                                    VALUES (?, ?, ?, ?, '', '', '', ?, 1, ?)
-                                    ON CONFLICT(series_id, volume_number, page_number) DO UPDATE SET
-                                        image_rel_path=excluded.image_rel_path,
-                                        has_image=1
-                                    """,
-                                    (
-                                        series_id,
-                                        vol_num,
-                                        p["page_number"],
-                                        p["title"],
-                                        p["image_rel_path"],
-                                        p["motion_config_json"],
-                                    ),
-                                )
-                    conn.execute(f"RELEASE SAVEPOINT {sp}")
-                    succeeded_fps[dir_name] = fp
-                    any_changed = True
-                except Exception as exc:
-                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-                    conn.execute(f"RELEASE SAVEPOINT {sp}")
-                    SCAN_ERRORS[dir_name] = str(exc)[:200]
-            conn.commit()
-            _COMIC_FINGERPRINTS[cache_key] = succeeded_fps
-        finally:
-            conn.close()
-
-    if any_changed:
-        redis_mgr.delete_prefix("tangmange:series:all")
-    return any_changed
-
-
-def list_all_series(username: str = "admin") -> list[dict[str, Any]]:
-    uname = (username or "admin").strip() or "admin"
-    is_admin = uname == "admin"
-    cache_key = f"tangmange:series:all:{uname}"
-    cached = redis_mgr.get_json(cache_key)
-    if cached is not None:
-        return cached
-
-    conn = get_conn()
-    try:
-        rows = conn.execute(
-            """
-            SELECT s.*, n.title AS source_book_title, n.chapter_count AS source_book_chapters,
-                   b.series_id IS NOT NULL AS in_bookshelf,
-                   COALESCE(p.volume_number, b.last_read_volume, 1) AS last_read_volume,
-                   COALESCE(p.page_number, b.last_read_page, 1) AS last_read_page,
-                   COALESCE(p.updated_at, 0) AS last_read_at
-            FROM series s
-            LEFT JOIN novels n ON s.source_book_id = n.book_id
-            LEFT JOIN bookshelf b ON b.username = ? AND b.series_id = s.series_id
-            LEFT JOIN reading_progress p ON p.rowid = (
-                SELECT rowid FROM reading_progress WHERE username = ? AND series_id = s.series_id
-                ORDER BY updated_at DESC, volume_number DESC LIMIT 1
-            )
-            ORDER BY s.updated_at DESC
-            """,
-            (uname, uname),
-        ).fetchall()
-        volumes_by_series: dict[str, list] = {}
-        for v in conn.execute("""SELECT v.*, COALESCE((
-                SELECT p.image_rel_path FROM pages p WHERE p.series_id = v.series_id
-                AND p.volume_number = v.volume_number AND p.has_image = 1
-                ORDER BY p.page_number LIMIT 1), s.cover_image) AS cover_thumb
-                FROM volumes v JOIN series s USING(series_id) ORDER BY v.series_id, v.volume_number"""):
-            volumes_by_series.setdefault(v["series_id"], []).append(dict(v))
-        links_by_series: dict[str, list] = {}
-        for link in conn.execute("""SELECT l.series_id, l.book_id, l.volume_number, l.chapter_file, l.relation_type,
-                n.title AS book_title FROM novel_comic_links l JOIN novels n USING(book_id)
-                ORDER BY l.series_id, l.volume_number"""):
-            item = dict(link)
-            links_by_series.setdefault(item.pop("series_id"), []).append(item)
-        result = []
-        for r in rows:
-            sid = r["series_id"]
-            result.append(
-                {
-                    "series_id": sid,
-                    "title": r["title"],
-                    "subtitle": r["subtitle"],
-                    "author": r["author"],
-                    "era": r["era"],
-                    "tags": json.loads(r["tags_json"] or "[]"),
-                    "cover_image": r["cover_image"],
-                    "hero_image": r["hero_image"],
-                    "heat_score": r["heat_score"],
-                    "description": r["description"],
-                    "chatgpt_thread_url": (r["chatgpt_thread_url"] if "chatgpt_thread_url" in r.keys() else "") if is_admin else "",
-                    "source_book_id": r["source_book_id"] or "",
-                    "source_book_title": r["source_book_title"] or "",
-                    "source_book_chapters": int(r["source_book_chapters"] or 0),
-                    "novel_links": links_by_series.get(sid, []),
-                    "has_cover": pick_cover(COMICS_DIR / sid, min_size=1) is not None,
-                    "in_bookshelf": bool(r["in_bookshelf"]),
-                    "last_read_volume": r["last_read_volume"],
-                    "last_read_page": r["last_read_page"],
-                    "last_read_at": r["last_read_at"],
-                    "volumes": volumes_by_series.get(sid, []),
-                }
-            )
-        redis_mgr.set_json(cache_key, result, ex=30)
-        return result
-    finally:
-        conn.close()
-
-
-def get_volume_pages(series_id: str, volume_number: int, *, is_admin: bool = True) -> dict[str, Any]:
-    conn = get_conn()
-    try:
-        vol = conn.execute(
-            "SELECT * FROM volumes WHERE series_id = ? AND volume_number = ?",
-            (series_id, volume_number),
-        ).fetchone()
-        rows = conn.execute(
-            "SELECT * FROM pages WHERE series_id = ? AND volume_number = ? ORDER BY page_number ASC",
-            (series_id, volume_number),
-        ).fetchall()
-        pages = []
-        for r in rows:
-            d = dict(r)
-            if not is_admin:
-                d["prompt"] = ""
-            d["motion_config"] = json.loads(d.pop("motion_config_json", "{}") or "{}")
-            d["bubbles"] = json.loads(d.pop("bubbles_json", "[]") or "[]")
-            pages.append(d)
-        return {
-            "volume": dict(vol) if vol else None,
-            "pages": pages,
-        }
-    finally:
-        conn.close()
-
-
-def save_reading_progress(
-    series_id: str, volume_number: int, page_number: int, read_mode: str, username: str = "admin"
-) -> bool:
-    uname = (username or "admin").strip() or "admin"
-    with _DB_LOCK, closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        # The reader renders actual page records, including script pages awaiting an image.
-        # A volume's planned_pages is not a set of readable page numbers.
-        if not conn.execute(
-            "SELECT 1 FROM pages JOIN volumes USING (series_id, volume_number) "
-            "WHERE series_id = ? AND volume_number = ? AND page_number = ?",
-            (series_id, volume_number, page_number),
-        ).fetchone():
-            return False
-        now = time.time()
-        conn.execute(
-            "INSERT OR IGNORE INTO users(username, password_hash, role, session_version, created_at) VALUES (?, '', 'reader', 0, ?)",
-            (uname, now),
-        )
-        conn.execute(
-            """
-            INSERT INTO reading_progress(username, series_id, volume_number, page_number, read_mode, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(username, series_id, volume_number) DO UPDATE SET
-                page_number=excluded.page_number,
-                read_mode=excluded.read_mode,
-                updated_at=excluded.updated_at
-            """,
-            (uname, series_id, volume_number, page_number, read_mode, now),
-        )
-        conn.execute(
-            "UPDATE bookshelf SET last_read_volume = ?, last_read_page = ? WHERE username = ? AND series_id = ?",
-            (volume_number, page_number, uname, series_id),
-        )
-    redis_mgr.set_json(
-        f"tangmange:progress:{uname}:{series_id}",
-        {"volume_number": volume_number, "page_number": page_number, "read_mode": read_mode},
-    )
-    redis_mgr.delete(f"tangmange:series:all:{uname}")
-    return True
-
-
-class LibraryItemNotFound(LookupError):
-    """The requested catalog entry no longer exists."""
-
-
-def _change_bookshelf(item_id: str, username: str, *, novel: bool, remove_only: bool) -> bool:
-    """Return membership after a legacy toggle or an idempotent removal."""
-    uname = (username or "admin").strip() or "admin"
-    # All SQL identifiers come from these two fixed schemas, never from the request.
-    table, catalog, key = ("novel_bookshelf", "novels", "book_id") if novel else ("bookshelf", "series", "series_id")
-    marker = (f"{table}_off", f"{uname}::{item_id}")
-    with _DB_LOCK, closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        if not conn.execute(f"SELECT 1 FROM {catalog} WHERE {key} = ?", (item_id,)).fetchone():
-            if remove_only:
-                return False  # No such membership, and no arbitrary ID to propagate to peers.
-            raise LibraryItemNotFound("未找到该作品")
-        removed = conn.execute(f"DELETE FROM {table} WHERE username = ? AND {key} = ?", (uname, item_id)).rowcount
-        added = not (removed or remove_only)
-        now = time.time()
-        if added:
-            conn.execute(
-                "INSERT OR IGNORE INTO users(username, password_hash, role, session_version, created_at) VALUES (?, '', 'reader', 0, ?)",
-                (uname, now),
-            )
-            conn.execute(f"INSERT INTO {table}(username, {key}, added_at) VALUES (?, ?, ?)", (uname, item_id, now))
-            conn.execute("DELETE FROM deleted_tombstones WHERE entity_type = ? AND entity_id = ?", marker)
-        else:
-            # Record an absent membership too: another replica may still have it.
-            # A retry must not advance its timestamp and override a later intentional re-add.
-            conn.execute(
-                """
-                INSERT INTO deleted_tombstones(entity_type, entity_id, deleted_at) VALUES (?, ?, ?)
-                ON CONFLICT(entity_type, entity_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
-                WHERE ?
-                """,
-                (*marker, now, removed),
-            )
-    if not novel:
-        redis_mgr.delete(f"tangmange:series:all:{uname}")
-    return added
-
-
-def toggle_bookshelf(series_id: str, username: str = "admin") -> bool:
-    return _change_bookshelf(series_id, username, novel=False, remove_only=False)
-
-
-def remove_from_bookshelf(series_id: str, username: str) -> bool:
-    return _change_bookshelf(series_id, username, novel=False, remove_only=True)
-
-
-def update_page_motion(series_id: str, volume_number: int, page_number: int, motion_config: dict[str, Any]) -> None:
-    with _DB_LOCK, closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("""SELECT v.vol_dir FROM volumes v JOIN pages p USING(series_id, volume_number)
-                              WHERE p.series_id=? AND p.volume_number=? AND p.page_number=?""",
-                           (series_id, volume_number, page_number)).fetchone()
-        if not row:
-            raise ValueError("没有找到要修改的分镜")
-        folder = assert_in_creation_workspace(COMICS_DIR / series_id)
-        script_path = assert_in_creation_workspace(folder / row["vol_dir"] / "script.json")
-        if not script_path.is_relative_to(folder) or not script_path.is_file():
-            raise ValueError("本机缺少该卷的分镜脚本，未保存动效")
-        if (script_path.parent / POLICY).is_file() or (script_path.parent / ACTIVE_EDITION).is_file():
-            raise ValueError("审核卷的分镜不能原地改写；本次动效仅供预览")
-        if motion_config.get("schema_version") == SCHEMA:
-            raise ValueError("动态分镜须通过创作工坊逐页验收后发布")
-        script = json.loads(script_path.read_text(encoding="utf-8"))
-        page = next((p for p in script.get("pages", []) if int(p.get("page", -1)) == page_number), None)
-        if page is None:
-            raise ValueError("脚本中没有对应的分镜，未保存动效")
-        page["motion_config"] = motion_config
-        conn.execute("UPDATE pages SET motion_config_json=? WHERE series_id=? AND volume_number=? AND page_number=?",
-                     (json.dumps(motion_config, ensure_ascii=False), series_id, volume_number, page_number))
-        tmp = script_path.with_name(f".motion-{uuid4().hex}.tmp")
-        try:
-            tmp.write_text(json.dumps(script, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(script_path)
-        finally:
-            tmp.unlink(missing_ok=True)
-        # The workspace script is authoritative; the next scan also rebuilds its SQLite mirror.
-
-
-def add_notification(title: str, body: str, series_id: str = "", volume_number: int = 0) -> int:
-    now = time.time()
-    with closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.execute(
-            """
-            INSERT INTO notifications(title, body, series_id, volume_number, is_read, created_at)
-            VALUES (?, ?, ?, ?, 0, ?)
-            """,
-            (title, body, series_id, volume_number, now),
-        )
-        nid = cur.lastrowid or 0
-    redis_mgr.set_json(
-        "tangmange:latest_notification",
-        {"id": nid, "title": title, "body": body, "series_id": series_id, "volume_number": volume_number, "created_at": now},
-        ex=3600,
-    )
-    return nid
-
-
-def list_notifications() -> list[dict[str, Any]]:
-    with closing(get_conn()) as conn:
-        rows = conn.execute("SELECT * FROM notifications ORDER BY created_at DESC LIMIT 30").fetchall()
-        return [dict(r) for r in rows]
-
-
-def mark_notification_read(notification_id: int) -> bool:
-    with closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        return conn.execute("UPDATE notifications SET is_read = 1 WHERE id = ?", (notification_id,)).rowcount == 1
-
-
-def mark_notifications_read() -> None:
-    with closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE notifications SET is_read = 1")
-
-
-def create_new_series(
-    series_id: str,
-    title: str,
-    subtitle: str,
-    era: str = "大唐",
-    tags: Optional[list[str]] = None,
-    art_style_anchor: str = "2D hand-drawn Chinese ink and watercolor style, multi-panel Tang comic page with clean Chinese speech bubbles",
-    first_vol_title: str = "第一卷：初章",
-    first_vol_summary: str = "等待创作分镜与画页。",
-    planned_pages: int = 22,
-    source_book_id: str = "",
-    chapter_file: str = "",
-    owner_username: str = "admin",
-) -> dict[str, Any]:
-    safe_id = series_id.strip().lower()
-    if not _SERIES_ID_RE.fullmatch(safe_id) or _WIN_RESERVED_NAME.fullmatch(safe_id):
-        raise ValueError("剧集 ID 只能包含 1-64 位小写英文字母、数字、下划线或连字符，且不能为系统保留名")
-
-    clean_source_book = source_book_id.strip()
-    if not clean_source_book:
-        raise ValueError("必须先在「小说中枢」创作并选定对应原著小说，才能新建漫改剧集")
-
-    sync_novels_from_disk()
-    with closing(get_conn()) as conn:
-        novel_row = conn.execute("SELECT book_id FROM novels WHERE book_id = ?", (clean_source_book,)).fetchone()
-        if not novel_row:
-            raise ValueError(f"未在小说中枢统一库找到原著《{clean_source_book}》，请先在小说中枢创建该小说")
-
-    series_dir = assert_in_creation_workspace(COMICS_DIR / safe_id)
-    if (series_dir / "master_outline.json").exists():
-        raise ValueError(f"漫画剧集 {safe_id} 已存在")
-
-    series_dir.mkdir(parents=True, exist_ok=True)
-    outline = {
-        "series_id": safe_id,
-        "title": title.strip(),
-        "subtitle": subtitle.strip(),
-        "author": (owner_username or "admin").strip() or "admin",
-        "era": era.strip() or "大唐",
-        "chatgpt_thread_url": "",
-        "cover_image": "",
-        "source_book_id": clean_source_book,
-        "source_chapter_file": chapter_file.strip(),
-        "owner_username": (owner_username or "admin").strip() or "admin",
-        "tags": tags or ["古风", "手绘", "动态漫"],
-        "art_style_anchor": art_style_anchor,
-        "characters": {},
-        "volumes": [
-            {
-                "volume": 1,
-                "vol_dir": "vol_01",
-                "title": first_vol_title,
-                "planned_pages": max(20, int(planned_pages)),
-                "summary": first_vol_summary,
-            }
-        ],
-    }
-    outline_path = assert_in_creation_workspace(series_dir / "master_outline.json")
-    outline_path.write_text(json.dumps(outline, ensure_ascii=False, indent=2), encoding="utf-8")
-    with _DB_LOCK, closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DELETE FROM deleted_tombstones WHERE entity_type = 'series' AND entity_id = ?", (safe_id,))
-    sync_workspace_comics(force=True)
-    add_notification(
-        title=f"📖 小说《{clean_source_book}》已漫改建档",
-        body=f"已在《唐漫阁》创建关联剧集《{title.strip()}》，共规划 {max(20, int(planned_pages))} 幕。",
-        series_id=safe_id,
-        volume_number=1,
-    )
-    return outline
-
-
-def get_unified_user(username: str) -> Optional[dict[str, Any]]:
-    with closing(get_conn()) as conn:
-        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-        return dict(row) if row else None
-
-
-def is_session_revoked(token: str) -> bool:
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-    with closing(get_conn()) as conn:
-        row = conn.execute("SELECT 1 FROM revoked_sessions WHERE token_hash = ?", (token_hash,)).fetchone()
-        return bool(row)
-
-
-def get_auth_state(username: str, token_hash: str) -> tuple[Optional[dict[str, Any]], bool]:
-    """Single indexed point lookup for user + revocation check without holding _DB_LOCK."""
-    with closing(get_conn()) as conn:
-        row = conn.execute(
-            """
-            SELECT u.username, u.role, u.session_version,
-                   EXISTS(SELECT 1 FROM revoked_sessions r WHERE r.token_hash = ?) AS is_revoked
-            FROM users u
-            WHERE u.username = ?
-            """,
-            (token_hash, username),
-        ).fetchone()
-        if not row:
-            rev = conn.execute("SELECT 1 FROM revoked_sessions WHERE token_hash = ?", (token_hash,)).fetchone()
-            return None, bool(rev)
-        return (
-            {
-                "username": row["username"],
-                "role": row["role"],
-                "session_version": int(row["session_version"] or 0),
-            },
-            bool(row["is_revoked"]),
-        )
-
-
-def _build_chapter_comic_map(
-    conn: sqlite3.Connection,
-    book_id: str,
-    chapters: list[dict[str, Any]],
-    links: list[dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    """Map novel chapter files to their corresponding comic volume & page anchors."""
-    if not links or not chapters:
-        return {}
-    primary = links[0]
-    sid = primary["series_id"]
-    vols = conn.execute(
-        "SELECT volume_number, title, completed_pages, planned_pages FROM volumes WHERE series_id = ? ORDER BY volume_number ASC",
-        (sid,),
-    ).fetchall()
-    vol_map = {int(v["volume_number"]): dict(v) for v in vols}
-    declared = {}
-    mapped_volumes = set()
-    try:
-        outline = load_json(assert_in_creation_workspace(COMICS_DIR / sid / "master_outline.json"))
-        for volume in outline.get("volumes", []):
-            number = int(volume["volume"])
-            files = volume.get("source_chapter_files")
-            if number not in vol_map or not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
-                continue
-            mapped_volumes.add(number)
-            page_count = int(vol_map[number]["planned_pages"])
-            for index, chapter in enumerate(files):
-                start = index * page_count // len(files) + 1
-                end = max(start, (index + 1) * page_count // len(files))
-                declared[chapter] = (number, start, end)
-    except (KeyError, OSError, TypeError, ValueError):
-        declared.clear()
-        mapped_volumes.clear()
-    changan_scene_ranges = {
-        1: (1, 1, 4, "雪夜井边初遇 · 灶火暖姜汤"),
-        2: (1, 2, 7, "雪林追兵与老井契约"),
-        3: (1, 5, 8, "晨醒试探 · 装傻赖宿"),
-        4: (1, 9, 15, "偷鸡炸灶 · 痛击恶仆"),
-        5: (1, 16, 22, "除夕汤饼 · 一宿枣木簪"),
-    }
-    mapping: dict[str, dict[str, Any]] = {}
-    for idx, ch in enumerate(chapters, start=1):
-        fname = ch.get("chapter_file") or ch.get("filename") or ""
-        if not fname:
-            continue
-        m = re.search(r"第(\d+)章", fname)
-        cnum = int(m.group(1)) if m else idx
-        if fname in declared:
-            vnum, p_start, p_end = declared[fname]
-            slabel = f"第{vnum}卷 · 对应动态漫"
-        elif sid == "changan_fox" and cnum in changan_scene_ranges:
-            vnum, p_start, p_end, slabel = changan_scene_ranges[cnum]
-        else:
-            vnum = max(1, (cnum - 1) // 5 + 1)
-            p_start = ((cnum - 1) % 5) * 4 + 1
-            p_end = p_start + 3
-            slabel = f"第{vnum}卷 · 对应动态漫"
-        vinfo = vol_map.get(vnum, {})
-        if not vinfo or vnum in mapped_volumes and fname not in declared:
-            continue
-        completed = int(vinfo.get("completed_pages") or 0)
-        mapping[fname] = {
-            "series_id": sid,
-            "series_title": primary.get("series_title", ""),
-            "volume_number": vnum,
-            "volume_title": vinfo.get("title", f"第{vnum}卷"),
-            "page_start": p_start if completed >= p_start else 1,
-            "page_end": min(completed, p_end) if completed > 0 else p_end,
-            "completed_pages": completed,
-            "scene_label": slabel,
-        }
-    return mapping
-
-
-def delete_comic_series_safe(series_id: str, confirm_title: str = "") -> dict[str, Any]:
-    """Safely move a comic series workspace directory into .trash and cascade-delete DB rows."""
-    if not re.fullmatch(r"[\w-]+", series_id):
-        raise ValueError("剧集 ID 无效")
-    moved_to: Optional[Path] = None
-    with _DB_LOCK, closing(get_conn()) as conn:
-        try:
+        # 清理磁盘上已移除的作品记录
+        db_books = [r["book_id"] for r in conn.execute("SELECT book_id FROM novels").fetchall()]
+        removed_books = [bid for bid in db_books if bid not in disk_book_ids]
+        if removed_books:
             with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute("SELECT title FROM series WHERE series_id = ?", (series_id,)).fetchone()
-                if not row:
-                    raise LibraryItemNotFound("未找到该漫画剧集，未移动任何文件")
-                title = row["title"]
-                if not isinstance(confirm_title, str) or not confirm_title.strip() or confirm_title not in (title, series_id):
-                    raise ValueError(f"确认失败：请输入完整漫画名「{title}」或 ID「{series_id}」")
+                conn.executemany("DELETE FROM novels WHERE book_id = ?", [(bid,) for bid in removed_books])
 
-                root = COMICS_DIR.resolve()
-                series_dir = root / series_id
-                trash_root = root.parent / ".trash"
-                trash_dir = trash_root / "comics"
-                if any(assert_in_creation_workspace(path) != path for path in (series_dir, trash_root, trash_dir)):
-                    raise PermissionError("漫画或回收站目录指向其他位置，已取消删除")
-                if series_dir.exists():
-                    if not series_dir.is_dir():
-                        raise ValueError("漫画工作区不是目录，已取消删除")
-                    trash_dir.mkdir(parents=True, exist_ok=True)
-                    dest = trash_dir / f"{series_id}_deleted_{uuid4().hex}"
-                    # Same-filesystem rename: never copy or partially move a workspace.
-                    series_dir.rename(dest)
-                    moved_to = dest
-                conn.execute("DELETE FROM series WHERE series_id = ?", (series_id,))
-                conn.execute(
-                    "INSERT OR REPLACE INTO deleted_tombstones(entity_type, entity_id, deleted_at) VALUES ('series', ?, ?)",
-                    (series_id, time.time()),
-                )
-        except Exception:
-            # The connection context has rolled back (including failed commits).
-            if moved_to is not None:
-                try:
-                    if series_dir.exists() or series_dir.is_symlink():
-                        raise FileExistsError(series_dir)
-                    moved_to.rename(series_dir)
-                except OSError as restore_error:
-                    raise RuntimeError(f"删除未完成且原目录无法还原；文件保留在 .trash/comics/{moved_to.name}，请手动恢复") from restore_error
-            raise
-    fps = _COMIC_FINGERPRINTS.get((str(DB_PATH), str(COMICS_DIR)))
-    if fps is not None:
-        fps.pop(series_id, None)
-    redis_mgr.delete_prefix("tangmange:series:all")
-    message = f"漫画《{title}》已移入回收站并解除关联" if moved_to else f"漫画《{title}》记录已删除，本机没有对应的工作目录"
-    return {"ok": True, "series_id": series_id, "title": title, "trash_path": str(moved_to or ""), "message": message}
+    with _SYNC_CACHE_LOCK:
+        _LAST_SYNC_TS[cache_key] = now
+    redis_mgr.delete_prefix("moshu:books")
+    return stats
 
 
-def delete_novel_chapter_safe(book_id: str, chapter_file: str) -> dict[str, Any]:
-    """Safely move a novel chapter .md file into 01_正文/.trash and remove DB chapter row."""
-    import shutil
-
-    clean_book = (book_id or "").strip()
-    clean_file = (chapter_file or "").strip()
-    if (
-        not clean_book
-        or not clean_file
-        or clean_book in (".", "..")
-        or clean_book.startswith(".")
-        or any(sep in clean_book for sep in ("/", "\\", "\x00"))
-        or any(sep in clean_file for sep in ("/", "\\", "\x00"))
-        or clean_file in (".", "..")
-    ):
-        raise ValueError("缺少合法的作品编号或章节文件名")
-    novels_root = NOVELS_DIR.resolve()
-    bdir = (novels_root / clean_book).resolve()
-    if not bdir.is_relative_to(novels_root) or bdir == novels_root or not bdir.is_dir():
-        raise ValueError(f"未找到作品：{clean_book}")
-    chapters_dir = bdir / "01_正文"
-    matches = [p for p in chapters_dir.rglob("*.md") if p.name == clean_file and not any(part.startswith(".") for part in p.relative_to(chapters_dir).parts)] if chapters_dir.exists() else []
-    if not matches:
-        raise ValueError(f"未找到章节：{clean_file}")
-    trash_dir = chapters_dir / ".trash"
-    trash_dir.mkdir(parents=True, exist_ok=True)
-    for src in matches:
-        dest = trash_dir / f"{src.stem}_deleted_{int(time.time())}{src.suffix}"
-        shutil.move(str(src), str(dest))
-    with _DB_LOCK, closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DELETE FROM novel_chapters WHERE book_id = ? AND chapter_file = ?", (clean_book, clean_file))
-        conn.execute(
-            "INSERT OR REPLACE INTO deleted_tombstones(entity_type, entity_id, deleted_at) VALUES ('novel_chapter', ?, ?)",
-            (f"{clean_book}::{clean_file}", time.time()),
-        )
-        remaining = conn.execute("SELECT COALESCE(SUM(word_count), 0) AS wc, COUNT(*) AS cnt FROM novel_chapters WHERE book_id = ?", (clean_book,)).fetchone()
-        conn.execute("UPDATE novels SET chapter_count = ?, word_count = ?, updated_at = ? WHERE book_id = ?", (remaining["cnt"], remaining["wc"], time.time(), clean_book))
-    _NOVEL_FINGERPRINTS.pop((str(DB_PATH), str(NOVELS_DIR)), None)
-    redis_mgr.delete_prefix("tangmange:series:all")
-    return {"ok": True, "book_id": clean_book, "file": clean_file, "message": f"章节 {clean_file} 已安全移入回收站"}
-
-
-def toggle_novel_bookshelf(book_id: str, username: str = "admin") -> bool:
-    return _change_bookshelf(book_id, username, novel=True, remove_only=False)
-
-
-def remove_from_novel_bookshelf(book_id: str, username: str) -> bool:
-    return _change_bookshelf(book_id, username, novel=True, remove_only=True)
-
-
-def _seed_novel_bookshelf(conn: sqlite3.Connection, username: str, now: float) -> None:
-    conn.execute(
+def _resolve_chapter_rel_path(conn: sqlite3.Connection, book_id: str, rel_or_file: str) -> str:
+    """将旧 chapter_file 或相对路径精确映射回磁盘唯一 rel_path。"""
+    target = (rel_or_file or "").strip().replace("\\", "/")
+    if not target:
+        return ""
+    row = conn.execute(
+        "SELECT rel_path FROM novel_chapters WHERE book_id = ? AND rel_path = ?",
+        (book_id, target),
+    ).fetchone()
+    if row:
+        return str(row["rel_path"])
+    fname = Path(target).name
+    row2 = conn.execute(
         """
-        INSERT OR IGNORE INTO novel_bookshelf(username, book_id, added_at)
-        SELECT ?, book_id, ? FROM novels n WHERE NOT EXISTS (
-            SELECT 1 FROM deleted_tombstones WHERE entity_type = 'novel_bookshelf_off'
-            AND entity_id = ? || '::' || n.book_id
-        )
+        SELECT rel_path FROM novel_chapters
+        WHERE book_id = ? AND chapter_file = ?
+        ORDER BY volume_order ASC, chapter_order ASC
+        LIMIT 1
         """,
-        (username, now, username),
-    )
+        (book_id, fname),
+    ).fetchone()
+    return str(row2["rel_path"]) if row2 else target
 
 
-_SEEDED_USERS: set[str] = set()
+def migrate_from_unified_db_once(legacy_db_path: Optional[Path] = None) -> dict[str, Any]:
+    """首次启动以严格只读 URI (?mode=ro) 从旧 unified_hub.db 迁入 admin 书架与阅读进度。
 
+    绝不打开写句柄、绝不修改或 DROP 旧库；通过 meta_kv 保证严格幂等。
+    """
+    marker_key = "migrated_from_unified_v1"
+    existing = get_meta(marker_key)
+    if existing:
+        try:
+            return {"skipped": True, **json.loads(existing)}
+        except ValueError:
+            return {"skipped": True, "marker": existing}
 
-def seed_user_default_bookshelf_once(username: str) -> None:
-    """Lazily seed a reader's bookshelf once (skip if they ever removed items themselves)."""
-    uname = (username or "").strip()
-    if not uname or uname in _SEEDED_USERS:
-        return
-    with closing(get_conn()) as conn:
-        has_rows = conn.execute(
-            "SELECT (SELECT COUNT(*) FROM novel_bookshelf WHERE username = ?) + (SELECT COUNT(*) FROM bookshelf WHERE username = ?)",
-            (uname, uname),
-        ).fetchone()[0]
-        has_tomb = conn.execute(
-            "SELECT 1 FROM deleted_tombstones WHERE entity_type IN ('novel_bookshelf_off', 'bookshelf_off') AND instr(entity_id, ?) = 1 LIMIT 1",
-            (f"{uname}::",),
-        ).fetchone()
-    _SEEDED_USERS.add(uname)
-    if not has_rows and not has_tomb:
-        seed_user_default_bookshelf(uname)
+    src_path = (legacy_db_path or LEGACY_UNIFIED_DB_PATH).resolve()
+    if not src_path.is_file() or src_path == DB_PATH.resolve():
+        summary = {"migrated": False, "reason": "no_legacy_db", "shelf_rows": 0, "progress_rows": 0}
+        set_meta(marker_key, json.dumps(summary, ensure_ascii=False))
+        return summary
 
+    # 先确保磁盘小说与 rel_path 索引就绪，以便把旧 chapter_file 精确回填为跨卷唯一 rel_path
+    sync_novels_from_disk(force=True)
 
-def seed_user_default_bookshelf(username: str) -> None:
-    """Seed existing published novels & series into a newly registered user's personal bookshelf."""
-    uname = (username or "").strip()
-    if not uname:
-        return
+    # 严格只读 URI 连接旧库（POSIX/Windows 兼容）
+    ro_uri = f"file:{quote(src_path.as_posix(), safe='/:')}?mode=ro"
+    shelf_migrated = 0
+    progress_migrated = 0
     now = time.time()
-    with closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            "INSERT OR IGNORE INTO users(username, password_hash, role, session_version, created_at) VALUES (?, '', 'reader', 0, ?)",
-            (uname, now),
-        )
-        if conn.execute("SELECT COUNT(*) FROM novel_bookshelf WHERE username = ?", (uname,)).fetchone()[0] == 0:
-            _seed_novel_bookshelf(conn, uname, now)
-        if conn.execute("SELECT COUNT(*) FROM bookshelf WHERE username = ?", (uname,)).fetchone()[0] == 0:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO bookshelf(username, series_id, added_at)
-                SELECT ?, series_id, ? FROM series s WHERE NOT EXISTS (
-                    SELECT 1 FROM deleted_tombstones WHERE entity_type = 'bookshelf_off'
-                    AND entity_id = ? || '::' || s.series_id
-                )
-                """,
-                (uname, now, uname),
-            )
-    redis_mgr.delete(f"tangmange:series:all:{uname}")
 
-
-def save_novel_reading_progress(
-    book_id: str,
-    chapter_file: str,
-    read_percent: int = 0,
-    char_offset: int = 0,
-    scroll_ratio: float = 0.0,
-    username: str = "admin",
-) -> bool:
-    uname = (username or "admin").strip() or "admin"
-    pct = max(0, min(100, int(read_percent or 0)))
-    coff = max(0, int(char_offset or 0))
-    srat = max(0.0, min(1.0, float(scroll_ratio or 0.0)))
-    now = time.time()
-    with closing(get_conn()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        chapter = conn.execute(
-            "SELECT 1 FROM novel_chapters WHERE book_id = ? AND chapter_file = ?", (book_id, chapter_file)
-        ).fetchone()
-        if not chapter:
-            return False
-        conn.execute(
-            """
-            INSERT INTO novel_chapter_progress(username, book_id, chapter_file, read_percent, char_offset, scroll_ratio, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(username, book_id, chapter_file) DO UPDATE SET
-                read_percent=MAX(novel_chapter_progress.read_percent, excluded.read_percent),
-                char_offset=excluded.char_offset,
-                scroll_ratio=excluded.scroll_ratio,
-                updated_at=excluded.updated_at
-            """,
-            (uname, book_id, chapter_file, pct, coff, srat, now),
-        )
-        cur = conn.execute(
-            "SELECT 1 FROM novel_bookshelf WHERE username = ? AND book_id = ?",
-            (uname, book_id),
-        ).fetchone()
-        if cur:
-            conn.execute(
-                """
-                UPDATE novel_bookshelf
-                SET last_read_chapter = ?, last_read_percent = ?, last_char_offset = ?, last_read_at = ?
-                WHERE username = ? AND book_id = ?
-                """,
-                (chapter_file, pct, coff, now, uname, book_id),
-            )
-        return True
-
-
-def get_user_novel_progress_map(username: str = "admin", book_id: str = "") -> dict[str, Any]:
-    """Return per-user chapter progress map and latest read position for one or all books."""
-    uname = (username or "admin").strip() or "admin"
-    with closing(get_conn()) as conn:
-        if book_id:
-            rows = conn.execute(
-                """
-                SELECT book_id, chapter_file, read_percent, char_offset, scroll_ratio, updated_at
-                FROM novel_chapter_progress
-                WHERE username = ? AND book_id = ?
-                ORDER BY updated_at DESC
-                """,
-                (uname, book_id),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT book_id, chapter_file, read_percent, char_offset, scroll_ratio, updated_at
-                FROM novel_chapter_progress
-                WHERE username = ?
-                ORDER BY updated_at DESC
-                """,
-                (uname,),
-            ).fetchall()
-        by_book: dict[str, dict[str, Any]] = {}
-        for r in rows:
-            bid = r["book_id"]
-            bentry = by_book.setdefault(
-                bid,
-                {
-                    "last_read_chapter": r["chapter_file"],
-                    "last_read_percent": int(r["read_percent"] or 0),
-                    "last_char_offset": int(r["char_offset"] or 0),
-                    "last_scroll_ratio": float(r["scroll_ratio"] or 0.0),
-                    "last_read_at": float(r["updated_at"] or 0.0),
-                    "chapters": {},
-                },
-            )
-            bentry["chapters"][r["chapter_file"]] = {
-                "read_percent": int(r["read_percent"] or 0),
-                "char_offset": int(r["char_offset"] or 0),
-                "scroll_ratio": float(r["scroll_ratio"] or 0.0),
-                "updated_at": float(r["updated_at"] or 0.0),
+    try:
+        with closing(sqlite3.connect(ro_uri, uri=True, timeout=5)) as old_conn:
+            old_conn.row_factory = sqlite3.Row
+            old_tables = {
+                r[0] for r in old_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
-        return by_book.get(book_id, {"last_read_chapter": "", "last_read_percent": 0, "last_char_offset": 0, "last_scroll_ratio": 0.0, "last_read_at": 0.0, "chapters": {}}) if book_id else by_book
+
+            old_shelf: list[dict[str, Any]] = []
+            if "novel_bookshelf" in old_tables:
+                cols = {r[1] for r in old_conn.execute("PRAGMA table_info(novel_bookshelf)").fetchall()}
+                if "username" in cols:
+                    rows = old_conn.execute(
+                        "SELECT * FROM novel_bookshelf WHERE username = 'admin'"
+                    ).fetchall()
+                else:
+                    rows = old_conn.execute("SELECT * FROM novel_bookshelf").fetchall()
+                old_shelf = [dict(r) for r in rows]
+
+            old_prog: list[dict[str, Any]] = []
+            if "novel_chapter_progress" in old_tables:
+                cols = {r[1] for r in old_conn.execute("PRAGMA table_info(novel_chapter_progress)").fetchall()}
+                if "username" in cols:
+                    rows = old_conn.execute(
+                        "SELECT * FROM novel_chapter_progress WHERE username = 'admin'"
+                    ).fetchall()
+                else:
+                    rows = old_conn.execute("SELECT * FROM novel_chapter_progress").fetchall()
+                old_prog = [dict(r) for r in rows]
+    except Exception as exc:
+        return {"migrated": False, "error": str(exc), "shelf_rows": 0, "progress_rows": 0}
+
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        known_books = {r["book_id"] for r in conn.execute("SELECT book_id FROM novels").fetchall()}
+
+        for item in old_prog:
+            bid = str(item.get("book_id") or "").strip()
+            if not bid or bid not in known_books:
+                continue
+            raw_chap = str(item.get("rel_path") or item.get("chapter_file") or "").strip()
+            rel_path = _resolve_chapter_rel_path(conn, bid, raw_chap)
+            if not rel_path:
+                continue
+            pct = max(0, min(100, int(item.get("read_percent") or 0)))
+            coff = max(0, int(item.get("char_offset") or 0))
+            srat = max(0.0, min(1.0, float(item.get("scroll_ratio") or 0.0)))
+            upd = float(item.get("updated_at") or now)
+            conn.execute(
+                """
+                INSERT INTO novel_chapter_progress(book_id, rel_path, read_percent, char_offset, scroll_ratio, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(book_id, rel_path) DO UPDATE SET
+                    read_percent = MAX(novel_chapter_progress.read_percent, excluded.read_percent),
+                    char_offset = CASE WHEN excluded.updated_at >= novel_chapter_progress.updated_at THEN excluded.char_offset ELSE novel_chapter_progress.char_offset END,
+                    scroll_ratio = CASE WHEN excluded.updated_at >= novel_chapter_progress.updated_at THEN excluded.scroll_ratio ELSE novel_chapter_progress.scroll_ratio END,
+                    updated_at = MAX(novel_chapter_progress.updated_at, excluded.updated_at)
+                """,
+                (bid, rel_path, pct, coff, srat, upd),
+            )
+            progress_migrated += 1
+
+        for item in old_shelf:
+            bid = str(item.get("book_id") or "").strip()
+            if not bid or bid not in known_books:
+                continue
+            added_at = float(item.get("added_at") or now)
+            raw_last = str(item.get("last_read_rel_path") or item.get("last_read_chapter") or "").strip()
+            mapped_rel = _resolve_chapter_rel_path(conn, bid, raw_last) if raw_last else ""
+            last_pct = max(0, min(100, int(item.get("last_read_percent") or 0)))
+            last_off = max(0, int(item.get("last_char_offset") or 0))
+            last_read_at = float(item.get("last_read_at") or 0.0)
+            last_opened = max(last_read_at, added_at)
+
+            # 若 novel_chapter_progress 中该书有更新记录，优先同步其精确百分比与滚屏比例
+            latest_prog = conn.execute(
+                """
+                SELECT rel_path, read_percent, char_offset, scroll_ratio, updated_at
+                FROM novel_chapter_progress
+                WHERE book_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (bid,),
+            ).fetchone()
+            last_srat = 0.0
+            if latest_prog:
+                if float(latest_prog["updated_at"] or 0.0) >= last_read_at or not mapped_rel:
+                    mapped_rel = str(latest_prog["rel_path"])
+                    last_pct = int(latest_prog["read_percent"] or 0)
+                    last_off = int(latest_prog["char_offset"] or 0)
+                    last_srat = float(latest_prog["scroll_ratio"] or 0.0)
+                    last_read_at = max(last_read_at, float(latest_prog["updated_at"] or 0.0))
+            elif mapped_rel:
+                # 兜底把旧书架上的最后阅读章节同步进进度表，确保 0 丢失
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO novel_chapter_progress(
+                        book_id, rel_path, read_percent, char_offset, scroll_ratio, updated_at
+                    ) VALUES (?, ?, ?, ?, 0.0, ?)
+                    """,
+                    (bid, mapped_rel, last_pct, last_off, last_read_at or added_at),
+                )
+                progress_migrated += 1
+
+            conn.execute(
+                """
+                INSERT INTO novel_bookshelf(
+                    book_id, in_bookshelf, is_pinned, read_status, added_at, last_opened_at,
+                    last_read_rel_path, last_read_percent, last_char_offset, last_scroll_ratio, last_read_at
+                ) VALUES (?, 1, 0, 'reading', ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(book_id) DO UPDATE SET
+                    in_bookshelf = 1,
+                    last_opened_at = MAX(novel_bookshelf.last_opened_at, excluded.last_opened_at),
+                    last_read_rel_path = CASE WHEN excluded.last_read_at >= novel_bookshelf.last_read_at AND excluded.last_read_rel_path != '' THEN excluded.last_read_rel_path ELSE novel_bookshelf.last_read_rel_path END,
+                    last_read_percent = CASE WHEN excluded.last_read_at >= novel_bookshelf.last_read_at THEN excluded.last_read_percent ELSE novel_bookshelf.last_read_percent END,
+                    last_char_offset = CASE WHEN excluded.last_read_at >= novel_bookshelf.last_read_at THEN excluded.last_char_offset ELSE novel_bookshelf.last_char_offset END,
+                    last_scroll_ratio = CASE WHEN excluded.last_read_at >= novel_bookshelf.last_read_at THEN excluded.last_scroll_ratio ELSE novel_bookshelf.last_scroll_ratio END,
+                    last_read_at = MAX(novel_bookshelf.last_read_at, excluded.last_read_at)
+                """,
+                (bid, added_at, last_opened, mapped_rel, last_pct, last_off, last_srat, last_read_at),
+            )
+            shelf_migrated += 1
+
+    summary = {
+        "migrated": True,
+        "source": str(src_path),
+        "shelf_rows": shelf_migrated,
+        "progress_rows": progress_migrated,
+        "migrated_at": now,
+    }
+    set_meta(marker_key, json.dumps(summary, ensure_ascii=False))
+    return summary
 
 
-def list_novels_catalog(username: str = "admin") -> list[dict[str, Any]]:
-    """Return all novels from unified DB along with chapters, bookshelf status, per-user progress, and comic mappings."""
-    uname = (username or "admin").strip() or "admin"
-    progress_by_book = get_user_novel_progress_map(uname)
+# ================= 书库、书架与阅读进度查询/写入 =================
+
+
+def get_books_catalog(active_tasks_by_book: Optional[dict[str, dict[str, Any]]] = None) -> list[dict[str, Any]]:
+    """一次性聚合书库元数据、书架置顶/阅读状态、精确续读进度与活跃 AI 任务。"""
+    active_map = active_tasks_by_book or {}
     with closing(get_conn()) as conn:
         novels = conn.execute("SELECT * FROM novels ORDER BY updated_at DESC").fetchall()
         shelf_rows = {
             r["book_id"]: dict(r)
-            for r in conn.execute("SELECT * FROM novel_bookshelf WHERE username = ?", (uname,)).fetchall()
+            for r in conn.execute("SELECT * FROM novel_bookshelf").fetchall()
         }
+        # 取每本书最新阅读进度与章节标题
+        latest_prog_rows = conn.execute(
+            """
+            SELECT p.book_id, p.rel_path, p.read_percent, p.char_offset, p.scroll_ratio, p.updated_at,
+                   c.title AS chapter_title, c.chapter_file
+            FROM novel_chapter_progress p
+            LEFT JOIN novel_chapters c ON c.book_id = p.book_id AND c.rel_path = p.rel_path
+            ORDER BY p.updated_at DESC
+            """
+        ).fetchall()
+        latest_prog_by_book: dict[str, dict[str, Any]] = {}
+        for r in latest_prog_rows:
+            bid = r["book_id"]
+            if bid not in latest_prog_by_book:
+                latest_prog_by_book[bid] = dict(r)
+
+        chapter_titles: dict[tuple[str, str], tuple[str, str]] = {}
+        for r in conn.execute("SELECT book_id, rel_path, title, chapter_file FROM novel_chapters").fetchall():
+            chapter_titles[(r["book_id"], r["rel_path"])] = (str(r["title"] or ""), str(r["chapter_file"] or ""))
+
         out: list[dict[str, Any]] = []
         for n in novels:
             bid = n["book_id"]
-            chapters = conn.execute(
-                "SELECT chapter_file, chapter_title, volume_name, word_count, chapter_order FROM novel_chapters WHERE book_id = ? ORDER BY chapter_order ASC",
-                (bid,),
-            ).fetchall()
-            links = conn.execute(
-                """
-                SELECT l.series_id, l.volume_number, l.chapter_file, l.relation_type, s.title AS series_title, s.cover_image
-                FROM novel_comic_links l
-                JOIN series s ON s.series_id = l.series_id
-                WHERE l.book_id = ?
-                ORDER BY l.created_at DESC
-                """,
-                (bid,),
-            ).fetchall()
-            links_list = [dict(l) for l in links]
-            chap_dicts = [dict(c) for c in chapters]
-            shelf_info = shelf_rows.get(bid) or {}
-            prog_info = progress_by_book.get(bid) or {}
-            last_ch = prog_info.get("last_read_chapter") or shelf_info.get("last_read_chapter", "")
-            last_pct = prog_info.get("last_read_percent") if prog_info else int(shelf_info.get("last_read_percent") or 0)
-            last_off = prog_info.get("last_char_offset") if prog_info else int(shelf_info.get("last_char_offset") or 0)
-            last_srat = prog_info.get("last_scroll_ratio", 0.0) if prog_info else 0.0
-            d = dict(n)
-            d["recent_chapters"] = list(reversed(chap_dicts[-20:]))
-            d["linked_comics"] = links_list
-            d["in_bookshelf"] = bid in shelf_rows
-            d["last_read_chapter"] = last_ch
-            d["last_read_percent"] = int(last_pct or 0)
-            d["last_char_offset"] = int(last_off or 0)
-            d["last_scroll_ratio"] = float(last_srat or 0.0)
-            d["chapter_progress_map"] = prog_info.get("chapters", {})
-            d["chapter_comic_map"] = _build_chapter_comic_map(conn, bid, chap_dicts, links_list)
-            out.append(d)
+            shelf = shelf_rows.get(bid) or {}
+            prog = latest_prog_by_book.get(bid) or {}
+            try:
+                tags = json.loads(n["tags_json"] or "[]")
+                if not isinstance(tags, list):
+                    tags = []
+            except ValueError:
+                tags = []
+
+            last_rel = str(prog.get("rel_path") or shelf.get("last_read_rel_path") or "")
+            ch_title, ch_file = chapter_titles.get((bid, last_rel), ("", Path(last_rel).name if last_rel else ""))
+            if not ch_title and prog.get("chapter_title"):
+                ch_title = str(prog["chapter_title"])
+            if not ch_file and last_rel:
+                ch_file = Path(last_rel).name
+
+            last_pct = int(prog["read_percent"]) if prog else int(shelf.get("last_read_percent") or 0)
+            last_off = int(prog["char_offset"]) if prog else int(shelf.get("last_char_offset") or 0)
+            last_srat = float(prog["scroll_ratio"]) if prog else float(shelf.get("last_scroll_ratio") or 0.0)
+            last_read_at = max(float(prog.get("updated_at") or 0.0), float(shelf.get("last_read_at") or 0.0))
+
+            cover_ver = int(n["cover_mtime_ns"] or 0)
+            encoded_bid = quote(bid, safe="")
+            cover_url = f"/api/novel/cover?book={encoded_bid}" + (f"&v={cover_ver}" if cover_ver else "")
+
+            out.append({
+                "id": bid,
+                "book_id": bid,
+                "title": str(n["title"] or bid),
+                "author": str(n["author"] or "作者"),
+                "genre": str(n["genre"] or "网文连载"),
+                "novel_type": str(n["novel_type"] or "million_long"),
+                "scale_type": str(n["novel_type"] or "million_long"),
+                "status": str(n["status"] or "serial"),
+                "description": str(n["description"] or ""),
+                "tags": tags,
+                "cover_url": cover_url,
+                "cover_version": cover_ver,
+                "chapter_count": int(n["chapter_count"] or 0),
+                "word_count": int(n["word_count"] or 0),
+                "latest_chapter_title": str(n["latest_chapter_title"] or ""),
+                "latest_chapter_rel_path": str(n["latest_chapter_rel_path"] or ""),
+                "updated_at": float(n["updated_at"] or 0.0),
+                "in_bookshelf": bool(shelf.get("in_bookshelf", 0)),
+                "is_pinned": bool(shelf.get("is_pinned", 0)),
+                "read_status": str(shelf.get("read_status") or ("reading" if last_read_at > 0 else "unread")),
+                "last_opened_at": float(shelf.get("last_opened_at") or last_read_at),
+                "last_read_rel_path": last_rel,
+                "last_read_chapter": ch_file,
+                "last_read_chapter_title": ch_title,
+                "last_read_percent": last_pct,
+                "last_char_offset": last_off,
+                "last_scroll_ratio": last_srat,
+                "last_read_at": last_read_at,
+                "active_task": active_map.get(bid),
+            })
+
+        # 默认置顶优先，其次最近阅读/打开时间，最后更新时间
+        out.sort(
+            key=lambda b: (
+                1 if b["is_pinned"] else 0,
+                b["last_read_at"],
+                b["last_opened_at"],
+                b["updated_at"],
+            ),
+            reverse=True,
+        )
         return out
 
 
-def get_db_summary() -> dict[str, Any]:
+def update_bookshelf(
+    book_id: str,
+    *,
+    action: Optional[str] = None,
+    in_bookshelf: Optional[bool] = None,
+    is_pinned: Optional[bool] = None,
+    read_status: Optional[str] = None,
+    touch_opened: bool = False,
+) -> Optional[dict[str, Any]]:
+    now = time.time()
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        exists = conn.execute("SELECT 1 FROM novels WHERE book_id = ?", (book_id,)).fetchone()
+        if not exists:
+            return None
+        cur = conn.execute("SELECT * FROM novel_bookshelf WHERE book_id = ?", (book_id,)).fetchone()
+        cur_shelf = bool(cur["in_bookshelf"]) if cur else False
+        cur_pin = bool(cur["is_pinned"]) if cur else False
+        cur_status = str(cur["read_status"]) if cur else "unread"
+        cur_added = float(cur["added_at"]) if cur and cur["added_at"] else now
+        cur_opened = float(cur["last_opened_at"]) if cur else 0.0
+
+        if action == "toggle":
+            new_shelf = not cur_shelf
+        elif action == "add":
+            new_shelf = True
+        elif action == "remove":
+            new_shelf = False
+        elif in_bookshelf is not None:
+            new_shelf = bool(in_bookshelf)
+        else:
+            new_shelf = cur_shelf if cur else True
+
+        new_pin = bool(is_pinned) if is_pinned is not None else (cur_pin if new_shelf else False)
+        if read_status in ("reading", "completed", "unread"):
+            new_status = read_status
+        else:
+            new_status = cur_status
+        new_opened = now if touch_opened else cur_opened
+
+        conn.execute(
+            """
+            INSERT INTO novel_bookshelf(
+                book_id, in_bookshelf, is_pinned, read_status, added_at, last_opened_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(book_id) DO UPDATE SET
+                in_bookshelf = excluded.in_bookshelf,
+                is_pinned = excluded.is_pinned,
+                read_status = excluded.read_status,
+                last_opened_at = excluded.last_opened_at
+            """,
+            (book_id, 1 if new_shelf else 0, 1 if new_pin else 0, new_status, cur_added, new_opened),
+        )
+        return {
+            "book_id": book_id,
+            "in_bookshelf": new_shelf,
+            "is_pinned": new_pin,
+            "read_status": new_status,
+            "last_opened_at": new_opened,
+        }
+
+
+def get_book_chapters_from_db(book_id: str) -> Optional[dict[str, Any]]:
+    """按分卷与顺序返回该书全部章节与精确进度映射。"""
     with closing(get_conn()) as conn:
-        tables = [
-            "users",
-            "novels",
-            "novel_chapters",
-            "series",
-            "volumes",
-            "pages",
-            "novel_comic_links",
-            "bookshelf",
-            "novel_bookshelf",
-            "novel_chapter_progress",
-            "reading_progress",
-            "notifications",
-            "deleted_tombstones",
-        ]
-        counts = {}
+        book_row = conn.execute("SELECT book_id, title FROM novels WHERE book_id = ?", (book_id,)).fetchone()
+        if not book_row:
+            return None
+        chap_rows = conn.execute(
+            """
+            SELECT rel_path, volume_name, volume_order, chapter_order, chapter_file,
+                   title, word_count, updated_at
+            FROM novel_chapters
+            WHERE book_id = ?
+            ORDER BY volume_order ASC, chapter_order ASC
+            """,
+            (book_id,),
+        ).fetchall()
+        prog_rows = conn.execute(
+            """
+            SELECT rel_path, read_percent, char_offset, scroll_ratio, updated_at
+            FROM novel_chapter_progress
+            WHERE book_id = ?
+            ORDER BY updated_at DESC
+            """,
+            (book_id,),
+        ).fetchall()
+        shelf_row = conn.execute(
+            "SELECT last_read_rel_path, last_read_percent, last_char_offset, last_scroll_ratio FROM novel_bookshelf WHERE book_id = ?",
+            (book_id,),
+        ).fetchone()
+
+    prog_map: dict[str, dict[str, Any]] = {}
+    last_rel = ""
+    last_pct = 0
+    last_off = 0
+    last_srat = 0.0
+    for r in prog_rows:
+        rp = str(r["rel_path"])
+        entry = {
+            "read_percent": int(r["read_percent"] or 0),
+            "char_offset": int(r["char_offset"] or 0),
+            "scroll_ratio": float(r["scroll_ratio"] or 0.0),
+            "updated_at": float(r["updated_at"] or 0.0),
+        }
+        prog_map[rp] = entry
+        if not last_rel:
+            last_rel = rp
+            last_pct = entry["read_percent"]
+            last_off = entry["char_offset"]
+            last_srat = entry["scroll_ratio"]
+    if not last_rel and shelf_row and shelf_row["last_read_rel_path"]:
+        last_rel = str(shelf_row["last_read_rel_path"])
+        last_pct = int(shelf_row["last_read_percent"] or 0)
+        last_off = int(shelf_row["last_char_offset"] or 0)
+        last_srat = float(shelf_row["last_scroll_ratio"] or 0.0)
+
+    volumes_map: dict[str, dict[str, Any]] = {}
+    flat: list[dict[str, Any]] = []
+    for r in chap_rows:
+        rp = str(r["rel_path"])
+        vol = str(r["volume_name"] or "第一卷")
+        v_ord = int(r["volume_order"] or 0)
+        c_ord = int(r["chapter_order"] or 0)
+        wc = int(r["word_count"] or 0)
+        cp = prog_map.get(rp) or {}
+        item = {
+            "rel_path": rp,
+            "filename": str(r["chapter_file"]),
+            "title": str(r["title"] or Path(rp).stem),
+            "volume": vol,
+            "volume_order": v_ord,
+            "chapter_order": c_ord,
+            "word_count": wc,
+            "char_count": wc,
+            "updated_at": float(r["updated_at"] or 0.0),
+            "read_percent": int(cp.get("read_percent") or 0),
+            "char_offset": int(cp.get("char_offset") or 0),
+            "scroll_ratio": float(cp.get("scroll_ratio") or 0.0),
+            "is_last_read": bool(last_rel and last_rel == rp),
+        }
+        flat.append(item)
+        v_entry = volumes_map.setdefault(
+            vol,
+            {"volume": vol, "volume_order": v_ord, "chapter_count": 0, "word_count": 0, "chapters": []},
+        )
+        v_entry["chapters"].append(item)
+        v_entry["chapter_count"] += 1
+        v_entry["word_count"] += wc
+
+    return {
+        "book_id": book_id,
+        "book_title": str(book_row["title"] or book_id),
+        "volumes": list(volumes_map.values()),
+        "chapters": flat,
+        "last_read_rel_path": last_rel,
+        "last_read_chapter": Path(last_rel).name if last_rel else "",
+        "last_read_percent": last_pct,
+        "last_char_offset": last_off,
+        "last_scroll_ratio": last_srat,
+        "chapter_progress_map": prog_map,
+    }
+
+
+def save_reading_progress(
+    book_id: str,
+    rel_or_file: str,
+    *,
+    read_percent: int = 0,
+    char_offset: int = 0,
+    scroll_ratio: float = 0.0,
+) -> Optional[str]:
+    """保存单用户阅读进度，按跨卷唯一 rel_path 写入并同步更新 novel_bookshelf。"""
+    pct = max(0, min(100, int(read_percent or 0)))
+    coff = max(0, int(char_offset or 0))
+    srat = max(0.0, min(1.0, float(scroll_ratio or 0.0)))
+    now = time.time()
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        rel_path = _resolve_chapter_rel_path(conn, book_id, rel_or_file)
+        chapter = conn.execute(
+            "SELECT 1 FROM novel_chapters WHERE book_id = ? AND rel_path = ?",
+            (book_id, rel_path),
+        ).fetchone()
+        if not chapter:
+            return None
+        conn.execute(
+            """
+            INSERT INTO novel_chapter_progress(book_id, rel_path, read_percent, char_offset, scroll_ratio, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(book_id, rel_path) DO UPDATE SET
+                read_percent = excluded.read_percent,
+                char_offset = excluded.char_offset,
+                scroll_ratio = excluded.scroll_ratio,
+                updated_at = excluded.updated_at
+            """,
+            (book_id, rel_path, pct, coff, srat, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO novel_bookshelf(
+                book_id, in_bookshelf, is_pinned, read_status, added_at, last_opened_at,
+                last_read_rel_path, last_read_percent, last_char_offset, last_scroll_ratio, last_read_at
+            ) VALUES (?, 1, 0, 'reading', ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(book_id) DO UPDATE SET
+                read_status = CASE WHEN novel_bookshelf.read_status = 'unread' THEN 'reading' ELSE novel_bookshelf.read_status END,
+                last_opened_at = excluded.last_opened_at,
+                last_read_rel_path = excluded.last_read_rel_path,
+                last_read_percent = excluded.last_read_percent,
+                last_char_offset = excluded.last_char_offset,
+                last_scroll_ratio = excluded.last_scroll_ratio,
+                last_read_at = excluded.last_read_at
+            """,
+            (book_id, now, now, rel_path, pct, coff, srat, now),
+        )
+        return rel_path
+
+
+def get_progress_map(book_id: str = "") -> dict[str, Any]:
+    with closing(get_conn()) as conn:
+        if book_id:
+            rows = conn.execute(
+                """
+                SELECT book_id, rel_path, read_percent, char_offset, scroll_ratio, updated_at
+                FROM novel_chapter_progress WHERE book_id = ? ORDER BY updated_at DESC
+                """,
+                (book_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT book_id, rel_path, read_percent, char_offset, scroll_ratio, updated_at
+                FROM novel_chapter_progress ORDER BY updated_at DESC
+                """
+            ).fetchall()
+    by_book: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        bid = str(r["book_id"])
+        rp = str(r["rel_path"])
+        entry = by_book.setdefault(
+            bid,
+            {
+                "last_read_rel_path": rp,
+                "last_read_chapter": Path(rp).name,
+                "last_read_percent": int(r["read_percent"] or 0),
+                "last_char_offset": int(r["char_offset"] or 0),
+                "last_scroll_ratio": float(r["scroll_ratio"] or 0.0),
+                "last_read_at": float(r["updated_at"] or 0.0),
+                "chapters": {},
+            },
+        )
+        entry["chapters"][rp] = {
+            "read_percent": int(r["read_percent"] or 0),
+            "char_offset": int(r["char_offset"] or 0),
+            "scroll_ratio": float(r["scroll_ratio"] or 0.0),
+            "updated_at": float(r["updated_at"] or 0.0),
+        }
+    if book_id:
+        return by_book.get(
+            book_id,
+            {
+                "last_read_rel_path": "",
+                "last_read_chapter": "",
+                "last_read_percent": 0,
+                "last_char_offset": 0,
+                "last_scroll_ratio": 0.0,
+                "last_read_at": 0.0,
+                "chapters": {},
+            },
+        )
+    return by_book
+
+
+def remap_chapter_rel_path(book_id: str, old_rel_path: str, new_rel_path: str) -> None:
+    """章节重命名/移动后同步迁移进度、书架指针与历史快照的 rel_path。"""
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        conn.execute(
+            "UPDATE OR REPLACE novel_chapter_progress SET rel_path = ? WHERE book_id = ? AND rel_path = ?",
+            (new_rel_path, book_id, old_rel_path),
+        )
+        conn.execute(
+            "UPDATE novel_bookshelf SET last_read_rel_path = ? WHERE book_id = ? AND last_read_rel_path = ?",
+            (new_rel_path, book_id, old_rel_path),
+        )
+        conn.execute(
+            "UPDATE chapter_revisions SET rel_path = ? WHERE book_id = ? AND rel_path = ?",
+            (new_rel_path, book_id, old_rel_path),
+        )
+
+
+# ================= 章节历史快照与左右 Diff =================
+
+
+def save_chapter_revision(
+    book_id: str,
+    rel_path: str,
+    content: str,
+    *,
+    source: str = "manual",
+    note: str = "",
+) -> Optional[int]:
+    """在覆盖写章节前保存历史快照（若与最新快照 SHA-256 相同则跳过重复写入）。"""
+    sha = hashlib.sha256((content or "").encode("utf-8")).hexdigest()
+    wcount = _count_clean_words(content)
+    now = time.time()
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        book_exists = conn.execute("SELECT 1 FROM novels WHERE book_id = ?", (book_id,)).fetchone()
+        if not book_exists:
+            return None
+        latest = conn.execute(
+            """
+            SELECT id, content_sha256 FROM chapter_revisions
+            WHERE book_id = ? AND rel_path = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (book_id, rel_path),
+        ).fetchone()
+        if latest and str(latest["content_sha256"]) == sha:
+            return int(latest["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO chapter_revisions(
+                book_id, rel_path, source, note, content, word_count, content_sha256, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (book_id, rel_path, source, note, content, wcount, sha, now),
+        )
+        rev_id = int(cur.lastrowid)
+        # 仅保留最近 _MAX_REVISIONS_PER_CHAPTER 条快照防止数据库膨胀
+        conn.execute(
+            """
+            DELETE FROM chapter_revisions
+            WHERE book_id = ? AND rel_path = ? AND id NOT IN (
+                SELECT id FROM chapter_revisions
+                WHERE book_id = ? AND rel_path = ?
+                ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (book_id, rel_path, book_id, rel_path, _MAX_REVISIONS_PER_CHAPTER),
+        )
+        return rev_id
+
+
+def list_chapter_revisions(book_id: str, rel_or_file: str, limit: int = 30) -> list[dict[str, Any]]:
+    with closing(get_conn()) as conn:
+        rel_path = _resolve_chapter_rel_path(conn, book_id, rel_or_file)
+        rows = conn.execute(
+            """
+            SELECT id, book_id, rel_path, source, note, word_count, content_sha256, created_at
+            FROM chapter_revisions
+            WHERE book_id = ? AND rel_path = ?
+            ORDER BY id DESC LIMIT ?
+            """,
+            (book_id, rel_path, max(1, min(100, int(limit)))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def compute_line_diff(old_text: str, new_text: str) -> list[dict[str, str]]:
+    """计算结构化行级 Diff，供双栏写作台直观展示与比对。"""
+    old_lines = (old_text or "").splitlines()
+    new_lines = (new_text or "").splitlines()
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines)
+    diff_lines: list[dict[str, str]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for line in old_lines[i1:i2]:
+                diff_lines.append({"type": "equal", "text": line})
+        elif tag == "delete":
+            for line in old_lines[i1:i2]:
+                diff_lines.append({"type": "delete", "text": line})
+        elif tag == "insert":
+            for line in new_lines[j1:j2]:
+                diff_lines.append({"type": "insert", "text": line})
+        elif tag == "replace":
+            for line in old_lines[i1:i2]:
+                diff_lines.append({"type": "delete", "text": line})
+            for line in new_lines[j1:j2]:
+                diff_lines.append({"type": "insert", "text": line})
+    return diff_lines
+
+
+def get_chapter_revision(revision_id: int) -> Optional[dict[str, Any]]:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM chapter_revisions WHERE id = ?", (revision_id,)).fetchone()
+        return dict(row) if row else None
+
+
+# ================= AI 写作任务持久化队列 =================
+
+
+def upsert_writing_task(task: dict[str, Any]) -> None:
+    now = time.time()
+    task_id = str(task.get("task_id") or "").strip()
+    if not task_id:
+        return
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO writing_tasks(
+                task_id, book_id, workflow, engine, model, effort, status, stage, progress,
+                chapter_count, prompt, params_json, logs_json, result_json, error,
+                resume_state_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                status = excluded.status,
+                stage = excluded.stage,
+                progress = excluded.progress,
+                logs_json = excluded.logs_json,
+                result_json = excluded.result_json,
+                error = excluded.error,
+                resume_state_json = excluded.resume_state_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                task_id,
+                str(task.get("book_id") or ""),
+                str(task.get("workflow") or "serial"),
+                str(task.get("engine") or "deepseek"),
+                str(task.get("model") or ""),
+                str(task.get("effort") or "medium"),
+                str(task.get("status") or "queued"),
+                str(task.get("stage") or ""),
+                int(task.get("progress") or 0),
+                int(task.get("chapter_count") or 1),
+                str(task.get("prompt") or ""),
+                json.dumps(task.get("params") or {}, ensure_ascii=False),
+                json.dumps(task.get("logs") or [], ensure_ascii=False),
+                json.dumps(task.get("result") or {}, ensure_ascii=False),
+                str(task.get("error") or ""),
+                json.dumps(task.get("resume_state") or {}, ensure_ascii=False),
+                float(task.get("created_at") or now),
+                float(task.get("updated_at") or now),
+            ),
+        )
+
+
+def _decode_task_row(row: sqlite3.Row) -> dict[str, Any]:
+    def _loads(raw: Any, fallback: Any) -> Any:
+        try:
+            return json.loads(raw) if raw else fallback
+        except ValueError:
+            return fallback
+
+    return {
+        "task_id": str(row["task_id"]),
+        "book_id": str(row["book_id"]),
+        "workflow": str(row["workflow"]),
+        "engine": str(row["engine"]),
+        "model": str(row["model"]),
+        "effort": str(row["effort"]),
+        "status": str(row["status"]),
+        "stage": str(row["stage"]),
+        "progress": int(row["progress"] or 0),
+        "chapter_count": int(row["chapter_count"] or 1),
+        "prompt": str(row["prompt"]),
+        "params": _loads(row["params_json"], {}),
+        "logs": _loads(row["logs_json"], []),
+        "result": _loads(row["result_json"], {}),
+        "error": str(row["error"]),
+        "resume_state": _loads(row["resume_state_json"], {}),
+        "created_at": float(row["created_at"] or 0.0),
+        "updated_at": float(row["updated_at"] or 0.0),
+    }
+
+
+def get_writing_task(task_id: str) -> Optional[dict[str, Any]]:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM writing_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return _decode_task_row(row) if row else None
+
+
+def list_writing_tasks(book_id: str = "", status: str = "", limit: int = 50) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if book_id:
+        clauses.append("book_id = ?")
+        params.append(book_id)
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(max(1, min(200, int(limit))))
+    with closing(get_conn()) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM writing_tasks {where} ORDER BY created_at DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_decode_task_row(r) for r in rows]
+
+
+def mark_interrupted_tasks_on_startup() -> int:
+    """将上次进程退出遗留的 queued/running 任务标记为中断，避免书卡永久挂起。"""
+    now = time.time()
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        cur = conn.execute(
+            """
+            UPDATE writing_tasks
+            SET status = 'failed',
+                stage = 'interrupted',
+                error = CASE WHEN error = '' THEN '服务重启，任务已中断（如有草稿可在编辑区恢复）' ELSE error END,
+                updated_at = ?
+            WHERE status IN ('queued', 'running')
+            """,
+            (now,),
+        )
+        return int(cur.rowcount or 0)
+
+
+# ================= 软删墓碑与回收站索引 =================
+
+
+def record_trash_item(
+    trash_id: str,
+    entity_type: str,
+    *,
+    book_id: str = "",
+    rel_path: str = "",
+    title: str = "",
+    trash_path: str = "",
+    meta: Optional[dict[str, Any]] = None,
+) -> None:
+    now = time.time()
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO deleted_tombstones(
+                trash_id, entity_type, book_id, rel_path, title, trash_path, meta_json, deleted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trash_id,
+                entity_type,
+                book_id,
+                rel_path,
+                title,
+                trash_path,
+                json.dumps(meta or {}, ensure_ascii=False),
+                now,
+            ),
+        )
+
+
+def list_trash_records(book_id: str = "") -> list[dict[str, Any]]:
+    with closing(get_conn()) as conn:
+        if book_id:
+            rows = conn.execute(
+                "SELECT * FROM deleted_tombstones WHERE book_id = ? ORDER BY deleted_at DESC",
+                (book_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM deleted_tombstones ORDER BY deleted_at DESC"
+            ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        try:
+            meta = json.loads(r["meta_json"] or "{}")
+        except ValueError:
+            meta = {}
+        out.append({
+            "trash_id": str(r["trash_id"]),
+            "entity_type": str(r["entity_type"]),
+            "book_id": str(r["book_id"]),
+            "rel_path": str(r["rel_path"]),
+            "title": str(r["title"]),
+            "trash_path": str(r["trash_path"]),
+            "meta": meta,
+            "deleted_at": float(r["deleted_at"] or 0.0),
+        })
+    return out
+
+
+def get_trash_record(trash_id: str) -> Optional[dict[str, Any]]:
+    with closing(get_conn()) as conn:
+        r = conn.execute("SELECT * FROM deleted_tombstones WHERE trash_id = ?", (trash_id,)).fetchone()
+        if not r:
+            return None
+        try:
+            meta = json.loads(r["meta_json"] or "{}")
+        except ValueError:
+            meta = {}
+        return {
+            "trash_id": str(r["trash_id"]),
+            "entity_type": str(r["entity_type"]),
+            "book_id": str(r["book_id"]),
+            "rel_path": str(r["rel_path"]),
+            "title": str(r["title"]),
+            "trash_path": str(r["trash_path"]),
+            "meta": meta,
+            "deleted_at": float(r["deleted_at"] or 0.0),
+        }
+
+
+def remove_trash_record(trash_id: str) -> None:
+    with _DB_LOCK, closing(get_conn()) as conn, conn:
+        conn.execute("DELETE FROM deleted_tombstones WHERE trash_id = ?", (trash_id,))
+
+
+def get_db_summary() -> dict[str, Any]:
+    tables = (
+        "novels",
+        "novel_chapters",
+        "novel_bookshelf",
+        "novel_chapter_progress",
+        "writing_tasks",
+        "chapter_revisions",
+        "deleted_tombstones",
+        "meta_kv",
+    )
+    counts: dict[str, int] = {}
+    with closing(get_conn()) as conn:
         for tbl in tables:
             try:
                 counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
             except Exception:
                 counts[tbl] = -1
-        return {"db_path": str(DB_PATH), "tables": counts}
-
-
-def update_series_thread_url(series_id: str, thread_url: str) -> None:
-    series_dir = assert_in_creation_workspace(COMICS_DIR / series_id)
-    outline_path = assert_in_creation_workspace(series_dir / "master_outline.json")
-    if not outline_path.exists():
-        raise ValueError(f"未找到剧集 {series_id}")
-    outline = json.loads(outline_path.read_text(encoding="utf-8"))
-    outline["chatgpt_thread_url"] = thread_url.strip()
-    outline_path.write_text(json.dumps(outline, ensure_ascii=False, indent=2), encoding="utf-8")
-    sync_workspace_comics()
+    return {"db_path": str(DB_PATH), "tables": counts}
