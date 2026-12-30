@@ -42,6 +42,21 @@
       </button>
     </div>
 
+    <!-- 双端并发修改冲突告警（保留双端原稿，禁止静默覆盖） -->
+    <div v-if="conflictBannerTask" class="ai-conflict-banner" role="alert">
+      <div class="ai-conflict-head">
+        <AlertTriangle :size="16" aria-hidden="true" />
+        <strong>检测到双端并发修改冲突（已保护双端原稿）</strong>
+      </div>
+      <p class="ai-conflict-desc">
+        {{ conflictBannerTask.error || "检测到电脑端与云端并发修改冲突，任务已安全终止。" }}
+      </p>
+      <ul v-if="conflictBannerFiles.length" class="ai-conflict-files">
+        <li v-for="(cf, idx) in conflictBannerFiles" :key="idx">{{ cf }}</li>
+      </ul>
+      <p class="ai-conflict-tip">已保留电脑端与云端双端原稿（未静默覆盖），请在双栏写作的历史快照中核对后再试。</p>
+    </div>
+
     <div class="ai-scroll-body">
       <!-- 1. 四种创作工作流 + 三引擎/模型/思考深度配置 -->
       <section class="ai-block">
@@ -117,6 +132,14 @@
               @click="switchToDeepSeek"
             >
               切换至 DeepSeek
+            </button>
+            <button
+              v-if="showConfigBridgeBtn"
+              type="button"
+              class="ms-btn ai-alert-btn"
+              @click="emit('open-settings', 'bridge')"
+            >
+              配置电脑桥接
             </button>
             <button
               v-if="showConfigDeepSeekBtn"
@@ -347,6 +370,7 @@
               <div class="ai-task-meta">
                 <strong>{{ workflowLabel(task.workflow) }}</strong>
                 <span class="ai-status-pill" :class="task.status">{{ statusLabel(task.status) }}</span>
+                <span v-if="isRemoteDesktopTask(task)" class="ai-remote-tag">电脑端执行</span>
                 <span class="tabular-nums">{{ task.engine || "—" }}{{ task.model ? ` / ${task.model}` : "" }}</span>
               </div>
               <button
@@ -372,6 +396,7 @@
 
 <script setup>
 import {
+  AlertTriangle,
   BookOpen,
   ChevronDown,
   ChevronUp,
@@ -475,10 +500,12 @@ const engineChoices = computed(() =>
     label: e.name || e.id,
     detail:
       e.available === false
-        ? e.desktop_only
-          ? "仅限 Windows 桌面端"
+        ? props.isCloud && e.id !== "deepseek"
+          ? "电脑端离线"
           : e.reason || e.error || "离线"
-        : "在线可用"
+        : props.isCloud && e.id !== "deepseek"
+          ? "电脑在线可用"
+          : "在线可用"
   }))
 );
 
@@ -491,9 +518,11 @@ const currentEngineAvailable = computed(() => currentEngineObj.value?.available 
 const currentEngineBadgeText = computed(() => {
   const e = currentEngineObj.value;
   if (!e) return "未探测";
-  if (e.available !== false) return "在线可用";
-  if (e.desktop_only || (props.isCloud && e.id !== "deepseek")) return "仅限桌面端";
+  if (e.available !== false) {
+    return props.isCloud && e.id !== "deepseek" ? "电脑在线可用" : "在线可用";
+  }
   if (e.id === "deepseek") return "未配置 API";
+  if (props.isCloud && e.id !== "deepseek") return "电脑端离线";
   return "当前离线";
 });
 
@@ -502,8 +531,8 @@ const currentEngineReason = computed(() => {
   if (!e) return "";
   if (e.reason || e.error) return String(e.reason || e.error);
   if (e.id === "deepseek") return "DeepSeek 官方 API 尚未启用，请在「全局设置」中填入 API Key 并保存。";
-  if (props.isCloud || e.desktop_only) {
-    return `${e.name || e.id} 仅支持在 Windows 桌面端本机运行；手机/云端请切换为 DeepSeek 官方 API。`;
+  if (props.isCloud) {
+    return `Windows 电脑桌面端当前离线，暂无法通过桥接使用 ${e.name || e.id}。请打开电脑端「墨枢书阁」并保持云端桥接在线，或切换 DeepSeek API。`;
   }
   return `${e.name || e.id} 当前未连接，请先启动对应客户端或点击「觉醒/连通测试」。`;
 });
@@ -512,8 +541,8 @@ const engineAlertTitle = computed(() => {
   if (wakeFeedback.tone === "ok") return "引擎连通检测通过";
   if (wakeFeedback.tone === "error") return "引擎连通检测未通过";
   const e = currentEngineObj.value;
-  if (e?.desktop_only || (props.isCloud && e?.id !== "deepseek")) return "云端/手机端不支持本地桌面引擎";
   if (e?.id === "deepseek") return "需先配置 DeepSeek 官方 API Key";
+  if (props.isCloud && e?.id !== "deepseek") return "电脑端离线，暂无法使用远程本地引擎";
   return "所选创作引擎暂未就绪";
 });
 
@@ -521,16 +550,18 @@ const showSwitchToDeepSeekBtn = computed(
   () =>
     !currentEngineAvailable.value &&
     form.engine !== "deepseek" &&
-    engineList.value.some((e) => e.id === "deepseek") &&
-    Boolean(props.isCloud || currentEngineObj.value?.desktop_only || engineList.value.some((e) => e.id === "deepseek" && e.available !== false))
+    engineList.value.some((e) => e.id === "deepseek")
+);
+
+const showConfigBridgeBtn = computed(
+  () => props.isCloud && !currentEngineAvailable.value && form.engine !== "deepseek"
 );
 
 const showConfigDeepSeekBtn = computed(
   () =>
     !currentEngineAvailable.value &&
     (form.engine === "deepseek" ||
-      ((props.isCloud || currentEngineObj.value?.desktop_only) &&
-        !engineList.value.some((e) => e.id === "deepseek" && e.available !== false)))
+      (props.isCloud && !engineList.value.some((e) => e.id === "deepseek" && e.available !== false)))
 );
 
 const currentModels = computed(() => catalogModels(currentEngineObj.value));
@@ -656,6 +687,37 @@ const bookTasks = computed(() =>
 const activeBookTask = computed(
   () => bookTasks.value.find((t) => t.status === "queued" || t.status === "running") || null
 );
+
+const activeOrLatestBookTask = computed(() => activeBookTask.value || bookTasks.value[0] || null);
+
+const conflictBannerTask = computed(() => {
+  const t = activeOrLatestBookTask.value;
+  if (!t || t.status !== "failed") return null;
+  if (t.result?.conflict || String(t.error || "").includes("冲突")) return t;
+  return null;
+});
+
+const conflictBannerFiles = computed(() => {
+  const list = conflictBannerTask.value?.result?.conflicts;
+  if (!Array.isArray(list)) return [];
+  const kindMap = {
+    chapters: "章节",
+    settings: "设定",
+    memory: "记忆",
+    extras: "插图/互动",
+    meta: "作品资料",
+    cover: "封面"
+  };
+  return list.map((item) => {
+    if (typeof item === "string") return item;
+    const kindLabel = kindMap[item?.kind] || item?.kind || "文件";
+    return item?.file ? `${kindLabel}：${item.file}` : kindLabel;
+  });
+});
+
+function isRemoteDesktopTask(task) {
+  return task?.execution_mode === "remote_desktop" || task?.params?.execution_mode === "remote_desktop";
+}
 
 const recentReviews = computed(() => (memory.review_history || []).slice(-50).reverse());
 
@@ -794,14 +856,12 @@ function syncEngineSelection(manual = false) {
     const current = findById(form.engine);
     if (savedEng && savedEng.available !== false && !form.model) {
       form.engine = savedEng.id;
+    } else if (current && current.available !== false) {
+      // 当前已选引擎（含在线的云端远程引擎）保持选中，不强制切走
     } else if (firstAvail && (!current || current.available === false)) {
       form.engine = firstAvail.id;
-    } else if (
-      (props.isCloud || savedEng?.desktop_only || current?.desktop_only) &&
-      dsEng &&
-      (!current || current.available === false)
-    ) {
-      // 云端/手机端在无可用本地引擎时优先停留在 DeepSeek，避免落入不可用的桌面专属引擎
+    } else if (props.isCloud && dsEng && (!current || current.available === false)) {
+      // 电脑端与本地引擎均离线时优先回落 DeepSeek，避免静默卡死
       form.engine = dsEng.id;
     } else if (savedEng && !form.model) {
       form.engine = savedEng.id;
@@ -874,13 +934,19 @@ async function handleWakeEngine() {
   wakeFeedback.text = "";
   try {
     const res = await wakeEngine(form.engine);
-    const msg = res?.message || (res?.ok ? "所选引擎连通正常" : "所选引擎暂未就绪");
-    wakeFeedback.tone = res?.ok ? "ok" : "error";
+    const ok = Boolean(res?.ok);
+    const fallbackOff =
+      !ok && props.isCloud && form.engine !== "deepseek" ? currentEngineReason.value : "所选引擎暂未就绪";
+    const msg = res?.message || (ok ? "所选引擎连通正常" : fallbackOff);
+    wakeFeedback.tone = ok ? "ok" : "error";
     wakeFeedback.text = msg;
     emit("toast", msg);
-    if (res?.ok) emit("refresh-engines", { refresh: true });
+    if (ok) emit("refresh-engines", { refresh: !res?.pending });
   } catch (err) {
-    const msg = err?.message || "引擎连通检测失败";
+    const msg =
+      err?.message ||
+      (props.isCloud && form.engine !== "deepseek" ? currentEngineReason.value : "") ||
+      "引擎连通检测失败";
     wakeFeedback.tone = "error";
     wakeFeedback.text = msg;
     emit("toast", msg);
@@ -1132,6 +1198,50 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.ai-conflict-banner {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(229, 57, 53, 0.28);
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+  font-size: 13px;
+}
+.ai-conflict-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ai-conflict-desc {
+  color: var(--text-main);
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.ai-conflict-files {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--status-danger);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.ai-conflict-tip {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ai-remote-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--status-info-bg);
+  color: var(--status-info);
 }
 
 .ai-scroll-body {
@@ -1742,7 +1852,7 @@ defineExpose({ dispatchTask, runOutlineCheck, loadWritingMemory, form });
   }
   .ai-alert-btn {
     flex: 1 1 auto;
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 </style>

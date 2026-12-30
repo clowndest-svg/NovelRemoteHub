@@ -44,6 +44,18 @@
 
       <!-- 分组 1：AI 引擎与创作偏好 -->
       <section class="mine-group" aria-label="创作与引擎配置">
+        <button type="button" class="mine-row" @click="emit('open-settings', 'bridge')">
+          <span class="mine-row-ico info"><Laptop :size="18" aria-hidden="true" /></span>
+          <span class="mine-row-main">
+            <strong>{{ isCloud ? "电脑端远程引擎桥接" : "云端远程遥控桥接" }}</strong>
+            <small>{{ bridgeSubtitle }}</small>
+          </span>
+          <span class="mine-row-tag" :class="bridgeTagClass">
+            {{ bridgeTagText }}
+          </span>
+          <ChevronRight :size="17" class="mine-chevron" aria-hidden="true" />
+        </button>
+
         <button type="button" class="mine-row" @click="emit('open-settings', 'deepseek')">
           <span class="mine-row-ico orange"><Sparkles :size="18" aria-hidden="true" /></span>
           <span class="mine-row-main">
@@ -110,6 +122,7 @@ import {
   ChevronRight,
   Compass,
   Download,
+  Laptop,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -123,6 +136,7 @@ const props = defineProps({
   engines: { type: Array, default: () => [] },
   isOnline: { type: Boolean, default: true },
   isCloud: { type: Boolean, default: false },
+  bridge: { type: Object, default: null },
   connectionLabel: { type: String, default: "服务在线" },
   updateState: { type: Object, default: () => ({}) }
 });
@@ -143,7 +157,32 @@ const deepseekSubtitle = computed(() =>
   deepseekReady.value ? "云端与手机端已连通" : "填入 API Key 开启手机端 AI 创作"
 );
 
-const currentVersion = computed(() => props.updateState?.current_version || "3.2.0");
+const bridgeOnline = computed(() =>
+  props.isCloud
+    ? Boolean(props.bridge?.online) || (props.engines || []).some((e) => e?.id !== "deepseek" && e?.available !== false)
+    : Boolean(props.bridge?.connected)
+);
+const bridgeTagClass = computed(() => (bridgeOnline.value ? "ok" : "warn"));
+const bridgeTagText = computed(() => {
+  if (props.isCloud) {
+    if (bridgeOnline.value) return "在线";
+    if (props.bridge?.paired) return "离线";
+    return "去配对";
+  }
+  return bridgeOnline.value ? "已连接" : "去配对";
+});
+const bridgeSubtitle = computed(() => {
+  if (props.isCloud) {
+    if (bridgeOnline.value) return `已连接：${props.bridge?.desktop_name || "Windows 电脑"}`;
+    if (props.bridge?.paired) return "已配对，等待电脑端开启墨枢书阁";
+    return "配对 Windows 电脑以遥控 Antigravity / Codex";
+  }
+  return bridgeOnline.value
+    ? "已接入云端，支持手机端远程遥控本机引擎"
+    : "输入手机配对码接入云端，开放远程遥控";
+});
+
+const currentVersion = computed(() => props.updateState?.current_version || "3.3.0");
 const hasNewUpdate = computed(() => {
   const st = props.updateState?.status;
   return st === "available" || st === "downloading" || st === "ready";
@@ -349,6 +388,10 @@ function onUpdateClick() {
 .mine-row-ico.orange {
   background: #FFF1E6;
   color: #FF5F00;
+}
+.mine-row-ico.info {
+  background: #EAF2FF;
+  color: #165DFF;
 }
 .mine-row-ico.blue {
   background: #EAF2FF;

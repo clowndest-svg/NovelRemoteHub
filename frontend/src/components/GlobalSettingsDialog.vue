@@ -95,7 +95,160 @@
               </div>
             </section>
 
-            <!-- 分区 2：DeepSeek 直连配置 -->
+            <!-- 分区 2：电脑端远程引擎桥接 -->
+            <section id="gs-bridge-section" ref="bridgeSectionRef" class="gs-section">
+              <div class="gs-sec-head">
+                <div class="gs-bridge-title-wrap">
+                  <Laptop :size="16" aria-hidden="true" />
+                  <h3 class="gs-sec-title">电脑端远程引擎桥接</h3>
+                </div>
+                <span class="gs-aw-pill" :class="bridgeBadgeClass">{{ bridgeStatusLabel }}</span>
+              </div>
+
+              <!-- 云端 / 手机端视图：配对码生成与在线状态 -->
+              <template v-if="isCloudMode">
+                <div class="gs-aw-status">
+                  <div class="gs-aw-meta">
+                    <div class="gs-aw-head-row">
+                      <span>已配对电脑：<strong>{{ bridgeState.desktop_name || "尚未绑定" }}</strong></span>
+                      <span class="tabular-nums">· 最近心跳：{{ bridgeLastSeenText }}</span>
+                      <span v-if="bridgeState.active_remote_tasks > 0" class="tabular-nums">· 运行中远程任务 {{ bridgeState.active_remote_tasks }}</span>
+                    </div>
+                    <p class="gs-aw-msg">
+                      {{
+                        bridgeState.online
+                          ? "电脑端桥接在线，可在手机端直接遥控 Antigravity 与 Codex 进行创作与章节同步。"
+                          : bridgeState.paired
+                            ? "电脑端当前离线，请在 Windows 电脑打开「墨枢书阁」客户端保持桥接在线。"
+                            : "尚未配对电脑端。生成 8 位配对码并在电脑端「全局设置」中输入即可一键连通。"
+                      }}
+                    </p>
+                  </div>
+                  <div class="gs-aw-actions">
+                    <button
+                      type="button"
+                      class="ms-btn"
+                      :disabled="bridgeBusy"
+                      @click="handleCreatePairCode"
+                    >
+                      <Link2 :size="14" aria-hidden="true" />
+                      <span>{{ bridgeBusy ? "生成中…" : "生成电脑配对码" }}</span>
+                    </button>
+                    <button
+                      v-if="bridgeState.paired"
+                      type="button"
+                      class="ms-btn ms-btn-danger"
+                      :disabled="bridgeBusy"
+                      @click="handleDisconnectBridge"
+                    >
+                      <Unlink :size="14" aria-hidden="true" />
+                      <span>断开当前电脑配对</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="pairCode.code" class="gs-pair-card">
+                  <div class="gs-pair-main">
+                    <span class="gs-label">一次性配对码</span>
+                    <div class="gs-pair-code-row">
+                      <strong class="gs-pair-code tabular-nums">{{ pairCode.code }}</strong>
+                      <span class="gs-pair-ttl tabular-nums">{{ pairCodeCountdownText }}</span>
+                    </div>
+                  </div>
+                  <button type="button" class="ms-btn" @click="copyPairCode">
+                    <Copy :size="14" aria-hidden="true" />
+                    <span>复制配对码</span>
+                  </button>
+                  <p class="gs-pair-guide">
+                    1. 在电脑端打开墨枢书阁 → 全局设置；2. 输入此配对码连接，即可在手机端遥控 Antigravity / Codex。
+                  </p>
+                </div>
+              </template>
+
+              <!-- Windows 桌面端视图：输入配对码/通行密钥接入云端 -->
+              <template v-else>
+                <div class="gs-aw-status">
+                  <div class="gs-aw-meta">
+                    <div class="gs-aw-head-row">
+                      <span>云端地址：{{ bridgeState.cloud_url || bridgeForm.cloudUrl }}</span>
+                      <span v-if="bridgeState.last_seen_at > 0" class="tabular-nums">· 最近连通：{{ bridgeLastSeenText }}</span>
+                    </div>
+                    <p class="gs-aw-msg">
+                      {{
+                        bridgeState.last_error
+                          ? `异常：${bridgeState.last_error}`
+                          : bridgeState.connected
+                            ? "已接入云端桥接，手机端可实时遥控本机 Antigravity 与 Codex 并同步章节。"
+                            : "输入手机端生成的 8 位配对码或个人设备通行密钥，即可让手机端安全遥控本机引擎。"
+                      }}
+                    </p>
+                  </div>
+                  <div v-if="bridgeState.paired || bridgeState.enabled || bridgeState.connected" class="gs-aw-actions">
+                    <button type="button" class="ms-btn" :disabled="bridgeBusy" @click="handleReconnectBridge">
+                      <RefreshCw :size="14" aria-hidden="true" />
+                      <span>立即重连</span>
+                    </button>
+                    <button type="button" class="ms-btn ms-btn-danger" :disabled="bridgeBusy" @click="handleDisconnectBridge">
+                      <Unlink :size="14" aria-hidden="true" />
+                      <span>断开云端桥接</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="gs-grid-2">
+                  <div class="gs-field span-2">
+                    <label class="gs-label" for="gs-bridge-code">云端配对码（8位）或设备通行密钥</label>
+                    <div class="gs-inline-group">
+                      <input
+                        id="gs-bridge-code"
+                        ref="bridgeCodeInputRef"
+                        v-model.trim="bridgeForm.codeOrKey"
+                        type="text"
+                        autocomplete="off"
+                        class="ms-input"
+                        placeholder="输入 8 位配对码（如 K7M9P2QR）或设备通行密钥"
+                      />
+                      <button
+                        type="button"
+                        class="ms-btn"
+                        :disabled="bridgeBusy || !bridgeForm.codeOrKey"
+                        @click="handleConnectBridge"
+                      >
+                        <Link2 :size="14" aria-hidden="true" />
+                        <span>{{ bridgeBusy ? "连接中…" : "配对并连接云端" }}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="gs-bridge-url-wrap">
+                  <button type="button" class="gs-link-toggle" @click="showBridgeUrl = !showBridgeUrl">
+                    {{ showBridgeUrl ? "收起云端服务器地址" : "修改云端服务器地址（默认 scientificexploration.art/novel）" }}
+                  </button>
+                  <div v-if="showBridgeUrl" class="gs-field">
+                    <label class="gs-label" for="gs-bridge-url">云端服务器地址</label>
+                    <input
+                      id="gs-bridge-url"
+                      v-model.trim="bridgeForm.cloudUrl"
+                      type="url"
+                      class="ms-input"
+                      placeholder="https://scientificexploration.art/novel"
+                    />
+                  </div>
+                </div>
+              </template>
+
+              <p
+                v-if="bridgeFeedback.text"
+                class="gs-inline-feedback"
+                :class="bridgeFeedback.tone"
+                role="status"
+              >
+                {{ bridgeFeedback.text }}
+              </p>
+            </section>
+
+            <!-- 分区 3：DeepSeek 直连配置 -->
             <section id="gs-deepseek-section" ref="deepseekSectionRef" class="gs-section">
               <div class="gs-sec-head">
                 <h3 class="gs-sec-title">DeepSeek 官方 API 直连</h3>
@@ -254,7 +407,7 @@
               <div class="gs-sec-head">
                 <h3 class="gs-sec-title">软件版本与在线更新</h3>
                 <span class="gs-ver-pill tabular-nums">
-                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.2.0"}` }}
+                  {{ nativeAppVersion ? `Android v${nativeAppVersion}` : `v${updateState?.current_version || "3.3.0"}` }}
                 </span>
               </div>
               <div class="gs-aw-status">
@@ -396,9 +549,18 @@
 </template>
 
 <script setup>
-import { Activity, BookCheck, Download, Play, RefreshCw, RotateCcw, Save, SlidersHorizontal, Trash2, X, Zap } from "lucide-vue-next";
-import { computed, nextTick, reactive, ref, watch } from "vue";
-import { formatApiError, novelApiFetch, updateDownloadUrl } from "../utils/api.js";
+import { Activity, BookCheck, Copy, Download, Laptop, Link2, Play, RefreshCw, RotateCcw, Save, SlidersHorizontal, Trash2, Unlink, X, Zap } from "lucide-vue-next";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
+import {
+  connectDesktopBridge,
+  createBridgePairCode,
+  disconnectDesktopBridge,
+  fetchBridgeStatus,
+  formatApiError,
+  novelApiFetch,
+  reconnectDesktopBridge,
+  updateDownloadUrl
+} from "../utils/api.js";
 import { formatRelativeTime } from "../utils/novelLibrary.js";
 import ThemeChoice from "./ThemeChoice.vue";
 
@@ -407,11 +569,12 @@ const props = defineProps({
   initialTab: { type: String, default: "settings" }, // 'settings' | 'trash'
   focusSection: { type: String, default: "" },
   isCloud: { type: Boolean, default: false },
+  bridge: { type: Object, default: null },
   updateState: { type: Object, default: null },
   checkingUpdate: { type: Boolean, default: false }
 });
 
-const emit = defineEmits(["close", "saved", "restored", "toast", "check-update", "open-update", "toggle-auto-update"]);
+const emit = defineEmits(["close", "saved", "restored", "bridge-updated", "toast", "check-update", "open-update", "toggle-auto-update"]);
 
 const latestInstaller = computed(() => props.updateState?.update || props.updateState?.server_package || null);
 const latestAndroidPkg = computed(() => props.updateState?.android_package || null);
@@ -450,6 +613,8 @@ function triggerNativeAndroidUpdate() {
 }
 
 const dialogRef = ref(null);
+const bridgeSectionRef = ref(null);
+const bridgeCodeInputRef = ref(null);
 const deepseekSectionRef = ref(null);
 const deepseekKeyInputRef = ref(null);
 const activeTab = ref("settings");
@@ -458,6 +623,28 @@ const savingSettings = ref(false);
 const settingsError = ref("");
 const testingDeepSeek = ref(false);
 const deepSeekFeedback = reactive({ tone: "", text: "" });
+const bridgeBusy = ref(false);
+const showBridgeUrl = ref(false);
+const bridgeFeedback = reactive({ tone: "", text: "" });
+const bridgeForm = reactive({
+  codeOrKey: "",
+  cloudUrl: "https://scientificexploration.art/novel"
+});
+const bridgeState = reactive({
+  online: false,
+  paired: false,
+  desktop_name: "",
+  app_version: "",
+  last_seen_at: 0,
+  status: "unconfigured",
+  enabled: false,
+  connected: false,
+  cloud_url: "https://scientificexploration.art/novel",
+  last_error: "",
+  active_remote_tasks: 0
+});
+const pairCode = reactive({ code: "", expiresAt: 0, remainingSeconds: 0 });
+let pairCountdownTimer = null;
 const triggeringAutoWrite = ref(false);
 const refreshingAutoWrite = ref(false);
 const autoWriteStatus = ref(null);
@@ -523,11 +710,19 @@ const isCloudMode = computed(() => Boolean(props.isCloud || props.updateState?.i
 const engineChoices = computed(() => [
   {
     value: "antigravity",
-    label: isCloudMode.value ? "Antigravity（仅桌面端）" : "Antigravity（本地 RPC）"
+    label: isCloudMode.value
+      ? bridgeState.online
+        ? "Antigravity（电脑端在线）"
+        : "Antigravity（电脑端离线）"
+      : "Antigravity（本地 RPC）"
   },
   {
     value: "codex",
-    label: isCloudMode.value ? "Codex（仅桌面端）" : "Codex（本地 Desktop）"
+    label: isCloudMode.value
+      ? bridgeState.online
+        ? "Codex（电脑端在线）"
+        : "Codex（电脑端离线）"
+      : "Codex（本地 Desktop）"
   },
   { value: "deepseek", label: "DeepSeek API" }
 ]);
@@ -581,6 +776,216 @@ function normalizeEffort(raw) {
 function clearDeepSeekFeedback() {
   deepSeekFeedback.tone = "";
   deepSeekFeedback.text = "";
+}
+
+function applyBridgeStatus(payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (typeof payload.online === "boolean") bridgeState.online = payload.online;
+  if (typeof payload.paired === "boolean") bridgeState.paired = payload.paired;
+  if (typeof payload.desktop_name === "string") bridgeState.desktop_name = payload.desktop_name;
+  if (typeof payload.app_version === "string") bridgeState.app_version = payload.app_version;
+  if (payload.last_seen_at !== undefined && Number.isFinite(Number(payload.last_seen_at))) {
+    bridgeState.last_seen_at = Number(payload.last_seen_at);
+  }
+  if (typeof payload.status === "string" && payload.status) bridgeState.status = payload.status;
+  if (typeof payload.enabled === "boolean") bridgeState.enabled = payload.enabled;
+  if (typeof payload.connected === "boolean") bridgeState.connected = payload.connected;
+  if (typeof payload.cloud_url === "string" && payload.cloud_url) {
+    bridgeState.cloud_url = payload.cloud_url;
+    if (!bridgeForm.cloudUrl) bridgeForm.cloudUrl = payload.cloud_url;
+  }
+  if (typeof payload.last_error === "string") bridgeState.last_error = payload.last_error;
+  if (payload.active_remote_tasks !== undefined && Number.isFinite(Number(payload.active_remote_tasks))) {
+    bridgeState.active_remote_tasks = Number(payload.active_remote_tasks);
+  }
+}
+
+watch(
+  () => props.bridge,
+  (next) => {
+    if (next && typeof next === "object") applyBridgeStatus(next);
+  },
+  { immediate: true, deep: true }
+);
+
+const bridgeStatusLabel = computed(() => {
+  if (isCloudMode.value) {
+    if (bridgeState.online) return "电脑端已在线";
+    if (bridgeState.paired) return "电脑端离线";
+    return "未配对电脑";
+  }
+  if (bridgeState.connected || bridgeState.status === "connected") return "已连接云端";
+  if (bridgeState.status === "connecting") return "连接中…";
+  if (bridgeState.status === "error") return "连接异常";
+  if (bridgeState.status === "paused") return "已暂停";
+  return "未配置";
+});
+
+const bridgeBadgeClass = computed(() => {
+  if (isCloudMode.value) {
+    if (bridgeState.online) return "ok";
+    if (bridgeState.paired) return "warn";
+    return "neutral";
+  }
+  if (bridgeState.connected || bridgeState.status === "connected") return "ok";
+  if (bridgeState.status === "error") return "danger";
+  if (bridgeState.status === "connecting" || bridgeState.status === "paused") return "warn";
+  return "neutral";
+});
+
+const bridgeLastSeenText = computed(() => {
+  const ts = Number(bridgeState.last_seen_at || 0);
+  return ts > 0 ? formatRelativeTime(ts) : "暂无心跳";
+});
+
+const pairCodeCountdownText = computed(() => {
+  if (!pairCode.code) return "";
+  if (pairCode.remainingSeconds <= 0) return "已过期，请重新生成";
+  const mins = Math.floor(pairCode.remainingSeconds / 60);
+  const secs = pairCode.remainingSeconds % 60;
+  return `${mins}分${String(secs).padStart(2, "0")}秒内有效`;
+});
+
+function stopPairCountdown() {
+  clearInterval(pairCountdownTimer);
+  pairCountdownTimer = null;
+}
+
+function startPairCountdown(ttlSeconds = 300) {
+  stopPairCountdown();
+  const ttl = Math.max(1, Number(ttlSeconds) || 300);
+  pairCode.expiresAt = Math.floor(Date.now() / 1000) + ttl;
+  pairCode.remainingSeconds = ttl;
+  pairCountdownTimer = setInterval(() => {
+    const left = Math.max(0, pairCode.expiresAt - Math.floor(Date.now() / 1000));
+    pairCode.remainingSeconds = left;
+    if (left <= 0) stopPairCountdown();
+  }, 1000);
+}
+
+async function loadBridgeStatus() {
+  try {
+    const data = await fetchBridgeStatus();
+    if (
+      data &&
+      (data.online !== undefined ||
+        data.connected !== undefined ||
+        data.paired !== undefined ||
+        data.status !== undefined)
+    ) {
+      applyBridgeStatus(data);
+    }
+  } catch {
+    // 单测或旧后端未挂载 bridge/status 时静默忽略
+  }
+}
+
+async function handleCreatePairCode() {
+  if (bridgeBusy.value) return;
+  bridgeBusy.value = true;
+  bridgeFeedback.tone = "";
+  bridgeFeedback.text = "";
+  try {
+    const data = await createBridgePairCode();
+    pairCode.code = String(data.code || "");
+    startPairCountdown(Number(data.ttl_seconds || 300));
+    emit("toast", "已生成 8 位电脑配对码");
+  } catch (err) {
+    bridgeFeedback.tone = "error";
+    bridgeFeedback.text = err?.message || "生成配对码失败";
+    emit("toast", bridgeFeedback.text);
+  } finally {
+    bridgeBusy.value = false;
+  }
+}
+
+async function copyPairCode() {
+  if (!pairCode.code) return;
+  try {
+    await navigator.clipboard?.writeText(pairCode.code);
+    emit("toast", `已复制配对码 ${pairCode.code}`);
+  } catch {
+    emit("toast", "剪贴板受限，请手动复制配对码");
+  }
+}
+
+async function handleConnectBridge() {
+  if (bridgeBusy.value || !bridgeForm.codeOrKey) return;
+  bridgeBusy.value = true;
+  bridgeFeedback.tone = "";
+  bridgeFeedback.text = "";
+  try {
+    const data = await connectDesktopBridge({
+      code_or_key: bridgeForm.codeOrKey,
+      cloud_url: bridgeForm.cloudUrl || "https://scientificexploration.art/novel",
+      auth_mode: "auto"
+    });
+    applyBridgeStatus(data);
+    bridgeForm.codeOrKey = "";
+    bridgeFeedback.tone = "ok";
+    bridgeFeedback.text = data.message || "已配对并连接云端桥接";
+    emit("bridge-updated", data);
+    emit("toast", bridgeFeedback.text);
+  } catch (err) {
+    bridgeFeedback.tone = "error";
+    bridgeFeedback.text = err?.message || "连接云端桥接失败";
+    emit("toast", bridgeFeedback.text);
+  } finally {
+    bridgeBusy.value = false;
+  }
+}
+
+async function handleReconnectBridge() {
+  if (bridgeBusy.value) return;
+  bridgeBusy.value = true;
+  bridgeFeedback.tone = "";
+  bridgeFeedback.text = "";
+  try {
+    const data = await reconnectDesktopBridge();
+    applyBridgeStatus(data);
+    bridgeFeedback.tone = "ok";
+    bridgeFeedback.text = data.message || "已触发云端桥接重连";
+    emit("bridge-updated", data);
+    emit("toast", bridgeFeedback.text);
+  } catch (err) {
+    bridgeFeedback.tone = "error";
+    bridgeFeedback.text = err?.message || "触发桥接重连失败";
+    emit("toast", bridgeFeedback.text);
+  } finally {
+    bridgeBusy.value = false;
+  }
+}
+
+async function handleDisconnectBridge() {
+  if (bridgeBusy.value) return;
+  bridgeBusy.value = true;
+  bridgeFeedback.tone = "";
+  bridgeFeedback.text = "";
+  try {
+    const data = await disconnectDesktopBridge();
+    applyBridgeStatus({
+      online: false,
+      paired: false,
+      connected: false,
+      enabled: false,
+      status: "unconfigured",
+      desktop_name: "",
+      last_error: "",
+      ...(data && typeof data === "object" ? data : {})
+    });
+    pairCode.code = "";
+    stopPairCountdown();
+    bridgeFeedback.tone = "ok";
+    bridgeFeedback.text = isCloudMode.value ? "已断开当前电脑配对" : "已断开云端桥接";
+    emit("bridge-updated", data);
+    emit("toast", bridgeFeedback.text);
+  } catch (err) {
+    bridgeFeedback.tone = "error";
+    bridgeFeedback.text = err?.message || "断开桥接失败";
+    emit("toast", bridgeFeedback.text);
+  } finally {
+    bridgeBusy.value = false;
+  }
 }
 
 function onDeepSeekKeyInput() {
@@ -884,6 +1289,7 @@ function switchToTrash() {
 }
 
 function close() {
+  stopPairCountdown();
   if (dialogRef.value?.open) dialogRef.value.close();
   emit("close");
 }
@@ -893,23 +1299,34 @@ watch(
   async ([isOpen, tab, focusSec]) => {
     if (isOpen) {
       clearDeepSeekFeedback();
+      bridgeFeedback.tone = "";
+      bridgeFeedback.text = "";
       activeTab.value = tab === "trash" ? "trash" : "settings";
       await nextTick();
       if (dialogRef.value && !dialogRef.value.open) {
         dialogRef.value.showModal();
       }
-      await Promise.all([loadSettings(), loadTrash()]);
-      if (activeTab.value === "settings" && focusSec === "deepseek") {
+      await Promise.all([loadSettings(), loadTrash(), loadBridgeStatus()]);
+      if (activeTab.value === "settings" && focusSec === "bridge") {
+        await nextTick();
+        bridgeSectionRef.value?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+        bridgeCodeInputRef.value?.focus?.({ preventScroll: true });
+      } else if (activeTab.value === "settings" && focusSec === "deepseek") {
         await nextTick();
         deepseekSectionRef.value?.scrollIntoView?.({ block: "center", behavior: "smooth" });
         deepseekKeyInputRef.value?.focus?.({ preventScroll: true });
       }
     } else if (dialogRef.value?.open) {
+      stopPairCountdown();
       dialogRef.value.close();
     }
   },
   { immediate: true }
 );
+
+onBeforeUnmount(() => {
+  stopPairCountdown();
+});
 </script>
 
 <style scoped>
@@ -968,6 +1385,68 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+.gs-bridge-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.gs-pair-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-soft-orange);
+  border: 1px solid rgba(255, 95, 0, 0.18);
+}
+.gs-pair-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.gs-pair-code-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.gs-pair-code {
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--accent);
+}
+.gs-pair-ttl {
+  font-size: 12px;
+  color: var(--status-warn);
+  font-weight: 600;
+}
+.gs-pair-guide {
+  flex: 1 0 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.gs-bridge-url-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gs-link-toggle {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
 }
 .gs-ver-pill {
   font-size: 12px;
@@ -1380,6 +1859,17 @@ watch(
   }
   .ms-dialog-foot {
     padding: 10px 14px;
+  }
+  .gs-inline-group {
+    flex-wrap: wrap;
+  }
+  .gs-inline-group .ms-input {
+    flex: 1 1 200px;
+  }
+  .gs-inline-group .ms-btn,
+  .gs-aw-actions .ms-btn,
+  .gs-pair-card .ms-btn {
+    min-height: 44px;
   }
 }
 </style>

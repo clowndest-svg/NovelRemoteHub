@@ -98,6 +98,7 @@
           :tasks="store.tasks.value"
           :sse-connected="store.sseConnected.value"
           :is-cloud="Boolean(store.health.is_cloud)"
+          :bridge="store.bridge"
           :direct-read-rel-path="directRead.relPath"
           :direct-read-seq="directRead.seq"
           @back-library="goLibrary"
@@ -134,6 +135,7 @@
           :engines="store.engines.value"
           :active-tasks-count="store.activeTasksCount.value"
           :is-cloud="Boolean(store.health.is_cloud)"
+          :bridge="store.bridge"
           @open-workspace="openWorkspace"
           @create-book="openCreateBook"
           @open-guide="openWorkflowGuide"
@@ -159,6 +161,7 @@
           :engines="store.engines.value"
           :is-online="Boolean(store.health.ok && store.health.local_db_healthy !== false)"
           :is-cloud="Boolean(store.health.is_cloud)"
+          :bridge="store.bridge"
           :connection-label="store.connectionLabel.value"
           :update-state="updateState"
           @open-settings="(sec) => openGlobalDialog('settings', sec)"
@@ -209,10 +212,12 @@
       :initial-tab="globalDialog.tab"
       :focus-section="globalDialog.focusSection"
       :is-cloud="Boolean(store.health.is_cloud)"
+      :bridge="store.bridge"
       :update-state="updateState"
       :checking-update="updateBusy"
       @close="globalDialog.open = false"
       @saved="() => store.fetchEngines({ refresh: true })"
+      @bridge-updated="handleBridgeUpdated"
       @restored="onTrashRestored"
       @check-update="handleManualUpdateCheck"
       @open-update="openUpdateDialog"
@@ -286,8 +291,8 @@ const globalDialog = reactive({ open: false, tab: "settings", focusSection: "" }
 const guideDialog = reactive({ open: false, tab: "million" });
 const updateState = reactive({
   status: "idle",
-  current_version: "3.2.0",
-  current_version_code: 30200,
+  current_version: "3.3.0",
+  current_version_code: 30300,
   auto_check: true,
   progress: 0,
   downloaded_bytes: 0,
@@ -562,6 +567,11 @@ async function onTrashRestored() {
   workspaceRef.value?.loadChapters?.();
 }
 
+function handleBridgeUpdated() {
+  void store.refreshBridgeStatus();
+  void store.fetchEngines({ refresh: false });
+}
+
 /** 保留 Android APK 原生返回键多层出栈协议（弹窗 -> 阅读器 -> 单书工作台 -> 非书架 Tab -> 退出 App） */
 function handleNativeBack() {
   const openDialog = [...document.querySelectorAll("dialog[open]")].at(-1);
@@ -595,6 +605,10 @@ onMounted(() => {
   pollTimer = setInterval(() => {
     if (!document.hidden && !store.sseConnected.value && !store.booting.value && !store.bootError.value) {
       void store.fetchTasks();
+      if (store.health.is_cloud || store.activeTasksCount.value > 0) {
+        void store.refreshBridgeStatus();
+        void store.fetchEngines({ refresh: false });
+      }
     }
   }, 6000);
 });

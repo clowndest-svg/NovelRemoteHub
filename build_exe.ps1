@@ -137,6 +137,9 @@ try {
         --hidden-import backend.novel.tomato `
         --hidden-import backend.novel.illustrations `
         --hidden-import backend.novel.sync `
+        --hidden-import backend.novel.bridge_store `
+        --hidden-import backend.novel.bridge_sync `
+        --hidden-import backend.novel.bridge_client `
         --hidden-import backend.novel.engines `
         --hidden-import backend.novel.engines.workspace `
         --hidden-import backend.novel.engines.deepseek `

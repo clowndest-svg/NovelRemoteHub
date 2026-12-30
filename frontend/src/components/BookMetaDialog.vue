@@ -237,10 +237,12 @@ const engineOptions = computed(() => {
         label: e.name || e.id,
         detail:
           e.available === false
-            ? e.desktop_only || (props.isCloud && e.id !== "deepseek")
-              ? "仅限 Windows 桌面端"
-              : "离线"
-            : "可用"
+            ? props.isCloud && e.id !== "deepseek"
+              ? "电脑端离线"
+              : e.reason || "离线"
+            : props.isCloud && e.id !== "deepseek"
+              ? "电脑端在线可用"
+              : "可用"
       }))
     : [
         { value: "deepseek", label: "DeepSeek" },

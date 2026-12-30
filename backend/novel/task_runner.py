@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence, Union
 
+from backend.novel import bridge_store
 from backend.novel import engines as engine_facade
 from backend.novel import illustrations
 from backend.novel import manager as novel_manager
@@ -299,15 +300,27 @@ class NovelTaskRunner:
     def _normalize_loaded_task(self, row: dict[str, Any]) -> dict[str, Any]:
         tid = str(row.get("task_id") or row.get("id"))
         logs = list(row.get("logs") or row.get("progress_log") or [])
+        params = dict(row.get("params") or row.get("extra_data") or {})
+        extra_data = dict(row.get("extra_data") or params)
+        exec_mode = str(
+            row.get("execution_mode")
+            or params.get("execution_mode")
+            or extra_data.get("execution_mode")
+            or "local"
+        )
+        if exec_mode not in ("local", "remote_desktop"):
+            exec_mode = "local"
+        action = str(row.get("action") or params.get("action") or "creative_instruction")
         return {
             "id": tid,
             "task_id": tid,
             "book_id": str(row.get("book_id") or ""),
-            "action": str(row.get("action") or "creative_instruction"),
+            "action": action,
             "workflow": str(row.get("workflow") or "serial"),
             "engine": str(row.get("engine") or "deepseek"),
             "model": str(row.get("model") or ""),
             "effort": str(row.get("effort") or ""),
+            "execution_mode": exec_mode,
             "status": str(row.get("status") or "failed"),
             "stage": str(row.get("stage") or ""),
             "progress": int(row.get("progress") or 0),
@@ -318,19 +331,26 @@ class NovelTaskRunner:
             "result": dict(row.get("result") or {}),
             "error": str(row.get("error") or ""),
             "cancel_requested": bool(row.get("cancel_requested", False)),
-            "extra_data": dict(row.get("extra_data") or {}),
+            "extra_data": extra_data,
+            "params": params,
             "created_at": float(row.get("created_at") or time.time()),
             "updated_at": float(row.get("updated_at") or time.time()),
+            "lease_updated_at": float(row.get("lease_updated_at") or row.get("updated_at") or time.time()),
             "completed_at": row.get("completed_at"),
         }
 
     def _snapshot_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        extra_copy = dict(task.get("extra_data") or {})
+        params_copy = dict(task.get("params") or extra_copy)
+        params_copy.setdefault("execution_mode", str(task.get("execution_mode") or "local"))
+        params_copy.setdefault("action", str(task.get("action") or "creative_instruction"))
         return {
             **task,
             "logs": list(task.get("logs", [])),
             "progress_log": list(task.get("logs", [])),
             "result": dict(task.get("result") or {}),
-            "extra_data": dict(task.get("extra_data") or {}),
+            "extra_data": extra_copy,
+            "params": params_copy,
         }
 
     def _persist_task(self, task: dict[str, Any]) -> None:
@@ -426,9 +446,14 @@ class NovelTaskRunner:
             now = time.time()
             for task in self._tasks.values():
                 if task["status"] in ("queued", "running"):
+                    is_remote = task.get("execution_mode") == "remote_desktop"
                     task["status"] = "failed"
                     task["stage"] = "interrupted"
-                    task["error"] = "应用重启导致未完成任务中断，请核对已落盘章节或草稿后重试"
+                    task["error"] = (
+                        "云端服务重启导致远程创作会话中断，请检查电脑端结果后重试"
+                        if is_remote
+                        else "应用重启导致未完成任务中断，请核对已落盘章节或草稿后重试"
+                    )
                     task["updated_at"] = now
                     task["completed_at"] = now
                     task["logs"].append(f"[{time.strftime('%H:%M:%S')}] {task['error']}")
@@ -512,10 +537,12 @@ class NovelTaskRunner:
         preferences_snapshot: Optional[dict[str, Any]] = None,
         request_id: Optional[str] = None,
         reject_if_busy: bool = False,
+        execution_mode: str = "local",
     ) -> dict[str, Any]:
         """提交创作任务进入进程内并发池，保证同书互斥与最多 4 本并行。"""
         clean_book = safe_component(str(book_id or "").strip())
         resolved_engine = canonical_engine(engine)
+        resolved_exec_mode = "remote_desktop" if execution_mode == "remote_desktop" else "local"
         resolved_workflow = workflow or (
             "create_new_novel"
             if action == "create_new_novel"
@@ -549,10 +576,17 @@ class NovelTaskRunner:
             extra = dict(extra_data or {})
             extra.setdefault("workflow", resolved_workflow)
             extra.setdefault("chapter_count", chapter_count)
+            extra["execution_mode"] = resolved_exec_mode
+            extra["action"] = action
             if preferences_snapshot is not None:
                 extra["preferences_snapshot"] = dict(preferences_snapshot)
 
-            initial_log = f"[{time.strftime('%H:%M:%S')}] 任务已入队（引擎：{resolved_engine}，工作流：{resolved_workflow}）"
+            initial_stage = "waiting_desktop" if resolved_exec_mode == "remote_desktop" else "queued"
+            initial_log = (
+                f"[{time.strftime('%H:%M:%S')}] 远程任务已入队，等待 Windows 电脑桌面端领单执行（引擎：{resolved_engine}，工作流：{resolved_workflow}）"
+                if resolved_exec_mode == "remote_desktop"
+                else f"[{time.strftime('%H:%M:%S')}] 任务已入队（引擎：{resolved_engine}，工作流：{resolved_workflow}）"
+            )
             task: dict[str, Any] = {
                 "id": tid,
                 "task_id": tid,
@@ -562,8 +596,9 @@ class NovelTaskRunner:
                 "engine": resolved_engine,
                 "model": str(model or ""),
                 "effort": str(effort or ""),
+                "execution_mode": resolved_exec_mode,
                 "status": "queued",
-                "stage": "queued",
+                "stage": initial_stage,
                 "progress": 0,
                 "chapter_count": chapter_count,
                 "prompt": str(prompt or ""),
@@ -573,8 +608,10 @@ class NovelTaskRunner:
                 "error": "",
                 "cancel_requested": False,
                 "extra_data": extra,
+                "params": dict(extra),
                 "created_at": now,
                 "updated_at": now,
+                "lease_updated_at": now,
                 "completed_at": None,
             }
             self._tasks[tid] = task
@@ -586,11 +623,15 @@ class NovelTaskRunner:
             snapshot = self._snapshot_task(task)
 
         self._publish_event("task_update", snapshot)
-        self._schedule()
+        if resolved_exec_mode == "remote_desktop":
+            bridge_store.notify_poll_waiters()
+        else:
+            self._schedule()
         return self.get_task(tid) or snapshot
 
     def cancel_task(self, task_id: str) -> dict[str, Any]:
         """取消排队中或执行中的任务；排队任务立即终止，执行中任务在下一检查点安全中断。"""
+        notify_remote_cancel = False
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -615,9 +656,13 @@ class NovelTaskRunner:
                 task["stage"] = "cancelling"
                 task["updated_at"] = now
                 task["logs"].append(f"[{time.strftime('%H:%M:%S')}] 已收到取消请求，正在安全停止当前阶段...")
+                if task.get("execution_mode") == "remote_desktop":
+                    notify_remote_cancel = True
             self._persist_task(task)
             snapshot = self._snapshot_task(task)
 
+        if notify_remote_cancel:
+            bridge_store.enqueue_cancel(task_id)
         self._publish_event("task_update", snapshot)
         self._schedule()
         return snapshot
@@ -626,19 +671,28 @@ class NovelTaskRunner:
         with self._lock:
             if self._shutdown:
                 return
+            local_active_count = sum(
+                1
+                for tid in self._active_by_book.values()
+                if self._tasks.get(tid, {}).get("execution_mode", "local") != "remote_desktop"
+            )
             remaining: list[str] = []
             for tid in self._queue:
                 task = self._tasks.get(tid)
                 if not task or task["status"] != "queued":
                     continue
+                if task.get("execution_mode") == "remote_desktop":
+                    remaining.append(tid)
+                    continue
                 book_id = task["book_id"]
-                if book_id in self._active_by_book or len(self._active_by_book) >= self.max_concurrent_books:
+                if book_id in self._active_by_book or local_active_count >= self.max_concurrent_books:
                     remaining.append(tid)
                     continue
                 task["status"] = "running"
                 task["stage"] = "running"
                 task["updated_at"] = time.time()
                 self._active_by_book[book_id] = tid
+                local_active_count += 1
                 self._persist_task(task)
                 thread = threading.Thread(
                     target=self._run_worker,
@@ -650,6 +704,278 @@ class NovelTaskRunner:
                 self._publish_event("task_update", self._snapshot_task(task))
                 thread.start()
             self._queue = remaining
+
+    # ----------------- 云端-桌面端远程任务协同接口 -----------------
+
+    def get_local_busy_state(self) -> dict[str, Any]:
+        """返回本地执行器当前忙书单与剩余可用并发槽位（供桌面端 /api/bridge/poll 上报）。"""
+        with self._lock:
+            active_books = sorted(self._active_by_book.keys())
+            active_tids = sorted(self._active_by_book.values())
+            slots = max(0, self.max_concurrent_books - len(self._active_by_book))
+            return {
+                "active_book_ids": active_books,
+                "active_task_ids": active_tids,
+                "available_slots": slots,
+            }
+
+    def has_claimable_remote_tasks(self, desktop_active_books: Optional[Sequence[str]] = None) -> bool:
+        """检查队列中是否存在可立即下发给桌面端的远程任务。"""
+        busy_remote = {str(b) for b in (desktop_active_books or ()) if str(b)}
+        with self._lock:
+            for tid in self._queue:
+                task = self._tasks.get(tid)
+                if not task or task["status"] != "queued" or task.get("cancel_requested"):
+                    continue
+                if task.get("execution_mode") != "remote_desktop":
+                    continue
+                if task["book_id"] in self._active_by_book or task["book_id"] in busy_remote:
+                    continue
+                return True
+            return False
+
+    def list_running_remote_tasks(self) -> list[dict[str, Any]]:
+        """列出云端所有处于 running 状态的远程桌面任务。"""
+        with self._lock:
+            return [
+                self._snapshot_task(t)
+                for t in self._tasks.values()
+                if t.get("execution_mode") == "remote_desktop" and t["status"] == "running"
+            ]
+
+    def get_cancelling_remote_task_ids(self) -> list[str]:
+        """列出云端已请求取消但仍在运行中的远程任务 ID。"""
+        with self._lock:
+            return [
+                str(t["task_id"])
+                for t in self._tasks.values()
+                if t.get("execution_mode") == "remote_desktop"
+                and t["status"] == "running"
+                and bool(t.get("cancel_requested"))
+            ]
+
+    def claim_remote_tasks(
+        self,
+        *,
+        active_book_ids: Optional[Sequence[str]] = None,
+        available_slots: int = MAX_CONCURRENT_BOOKS,
+    ) -> list[dict[str, Any]]:
+        """为在线桌面端原子领单，严格保证单书串行与桌面可用槽位上限。"""
+        desktop_busy = {str(b) for b in (active_book_ids or ()) if str(b)}
+        slots = max(0, int(available_slots))
+        if slots <= 0:
+            return []
+
+        claimed: list[dict[str, Any]] = []
+        with self._lock:
+            now = time.time()
+            remaining: list[str] = []
+            for tid in self._queue:
+                task = self._tasks.get(tid)
+                if not task or task["status"] != "queued":
+                    continue
+                if (
+                    task.get("execution_mode") != "remote_desktop"
+                    or task.get("cancel_requested")
+                    or slots <= 0
+                    or task["book_id"] in self._active_by_book
+                    or task["book_id"] in desktop_busy
+                ):
+                    remaining.append(tid)
+                    continue
+                book_id = task["book_id"]
+                task["status"] = "running"
+                task["stage"] = "desktop_running"
+                task["updated_at"] = now
+                task["lease_updated_at"] = now
+                task["logs"].append(f"[{time.strftime('%H:%M:%S')}] 已下发至 Windows 电脑桌面端执行")
+                self._active_by_book[book_id] = tid
+                desktop_busy.add(book_id)
+                slots -= 1
+                self._persist_task(task)
+                claimed.append(self._snapshot_task(task))
+            self._queue = remaining
+
+        for snap in claimed:
+            self._publish_event("task_update", snap)
+        return claimed
+
+    def update_remote_progress(
+        self,
+        task_id: str,
+        *,
+        stage: Optional[str] = None,
+        progress: Optional[int] = None,
+        logs: Optional[Sequence[str]] = None,
+        heartbeat_only: bool = False,
+    ) -> dict[str, Any]:
+        """接收桌面端远程任务心跳、阶段、百分比与实时日志，并转发 SSE。"""
+        log_events: list[dict[str, Any]] = []
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise KeyError(f"任务不存在：{task_id}")
+            if task["status"] in ("completed", "failed", "cancelled"):
+                return {
+                    "ok": False,
+                    "terminal": True,
+                    "status": task["status"],
+                    "cancel_requested": bool(task.get("cancel_requested")),
+                }
+            now = time.time()
+            task["lease_updated_at"] = now
+            task["updated_at"] = now
+            if not heartbeat_only:
+                if stage is not None and not task.get("cancel_requested"):
+                    task["stage"] = str(stage)[:64]
+                if progress is not None:
+                    task["progress"] = max(0, min(100, int(progress)))
+                for raw_line in logs or ():
+                    text = str(raw_line or "").strip()[:4000]
+                    if not text:
+                        continue
+                    line = text if re.match(r"^\[\d{2}:\d{2}:\d{2}\]", text) else f"[{time.strftime('%H:%M:%S')}] {text}"
+                    task["logs"].append(line)
+                    log_events.append(
+                        {
+                            "task_id": task_id,
+                            "book_id": task["book_id"],
+                            "line": line,
+                            "stage": task["stage"],
+                            "progress": task["progress"],
+                        }
+                    )
+                if len(task["logs"]) > 200:
+                    task["logs"] = task["logs"][-200:]
+                task["progress_log"] = task["logs"]
+            self._persist_task(task)
+            res = {
+                "ok": True,
+                "terminal": False,
+                "status": task["status"],
+                "cancel_requested": bool(task.get("cancel_requested")),
+            }
+
+        bridge_store.touch_task_lease(task_id)
+        for ev in log_events:
+            self._publish_event("task_log", ev)
+        return res
+
+    def complete_remote_task(
+        self,
+        task_id: str,
+        *,
+        result: Optional[dict[str, Any]] = None,
+        summary: str = "",
+        sync_revision: str = "",
+    ) -> dict[str, Any]:
+        """标记远程桌面任务顺利完成并释放单书排他锁。"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise KeyError(f"任务不存在：{task_id}")
+            if task["status"] in ("completed", "failed", "cancelled"):
+                raise bridge_store.BridgeStaleTaskError("任务已终止，拒绝延迟回写")
+            now = time.time()
+            res_obj = dict(result or {})
+            if summary and not res_obj.get("summary"):
+                res_obj["summary"] = str(summary)
+            if sync_revision:
+                res_obj["sync_revision"] = str(sync_revision)
+            task["status"] = "completed"
+            task["stage"] = "completed"
+            task["progress"] = 100
+            task["result"] = res_obj
+            task["updated_at"] = now
+            task["lease_updated_at"] = now
+            task["completed_at"] = now
+            summary_line = str(res_obj.get("summary") or summary or "远程桌面任务已完成")
+            task["logs"].append(f"[{time.strftime('%H:%M:%S')}] {summary_line}")
+            if len(task["logs"]) > 200:
+                task["logs"] = task["logs"][-200:]
+            task["progress_log"] = task["logs"]
+            book_id = task["book_id"]
+            if self._active_by_book.get(book_id) == task_id:
+                self._active_by_book.pop(book_id, None)
+            self._persist_task(task)
+            snapshot = self._snapshot_task(task)
+
+        bridge_store.clear_task_lease(task_id)
+        self._publish_event("task_update", snapshot)
+        self._schedule()
+        return snapshot
+
+    def fail_remote_task(
+        self,
+        task_id: str,
+        *,
+        error: str,
+        conflict: bool = False,
+        conflicts: Optional[list[dict[str, Any]]] = None,
+        cancelled: bool = False,
+        lease_expired: bool = False,
+    ) -> dict[str, Any]:
+        """标记远程桌面任务失败、冲突或已取消，并释放单书排他锁。"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise KeyError(f"任务不存在：{task_id}")
+            if task["status"] in ("completed", "failed", "cancelled"):
+                if lease_expired:
+                    return self._snapshot_task(task)
+                raise bridge_store.BridgeStaleTaskError("任务已终止，拒绝延迟回写")
+            now = time.time()
+            final_status = "cancelled" if (cancelled and not conflict and not lease_expired) else "failed"
+            task["status"] = final_status
+            task["stage"] = final_status
+            task["error"] = str(error or "远程任务执行失败")[:2000]
+            task["updated_at"] = now
+            task["lease_updated_at"] = now
+            task["completed_at"] = now
+            if conflict or conflicts:
+                merged_res = dict(task.get("result") or {})
+                merged_res["conflict"] = bool(conflict)
+                merged_res["conflicts"] = list(conflicts or [])
+                task["result"] = merged_res
+            prefix = "已取消" if final_status == "cancelled" else "执行失败"
+            task["logs"].append(f"[{time.strftime('%H:%M:%S')}] {prefix}：{task['error']}")
+            if len(task["logs"]) > 200:
+                task["logs"] = task["logs"][-200:]
+            task["progress_log"] = task["logs"]
+            book_id = task["book_id"]
+            if self._active_by_book.get(book_id) == task_id:
+                self._active_by_book.pop(book_id, None)
+            if task_id in self._queue:
+                self._queue.remove(task_id)
+            self._persist_task(task)
+            snapshot = self._snapshot_task(task)
+
+        bridge_store.clear_task_lease(task_id)
+        self._publish_event("task_update", snapshot)
+        self._schedule()
+        return snapshot
+
+    def publish_chapter_written(
+        self,
+        task_id: str,
+        book_id: str,
+        rel_path: str,
+        filename: Optional[str] = None,
+    ) -> None:
+        """向 SSE 订阅者广播章节写入事件（供远程同步落盘后实时刷新阅读目录）。"""
+        self._publish_event(
+            "chapter_written",
+            {
+                "task_id": task_id,
+                "book_id": book_id,
+                "rel_path": rel_path,
+                "filename": filename or Path(rel_path).name,
+            },
+        )
+
+    def publish_bridge_status(self, status_payload: dict[str, Any]) -> None:
+        """向 SSE 订阅者广播桌面端桥接在线/离线状态变化。"""
+        self._publish_event("bridge_status", dict(status_payload or {}))
 
     def _append_log(self, task_id: str, message: str, *, stage: Optional[str] = None, progress: Optional[int] = None) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {str(message)[:4000]}"

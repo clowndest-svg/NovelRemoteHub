@@ -241,6 +241,9 @@ def default_user_settings() -> dict[str, Any]:
         "auto_write_engine_order": ["antigravity", "codex", "deepseek"],
         "auto_write_fallback": True,
         "auto_ensure_outline": False,
+        "cloud_bridge_enabled": False,
+        "cloud_bridge_url": "",
+        "cloud_bridge_token": "",
     }
 
 
@@ -263,9 +266,12 @@ def get_user_settings(config_dir: Optional[Union[str, Path]] = None) -> dict[str
 
 
 def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    """返回脱敏后的公开设置（绝不回显明文 deepseek_api_key），附带前端别名字段。"""
+    """返回脱敏后的公开设置（绝不回显明文 deepseek_api_key / cloud_bridge_token），附带前端别名字段。"""
     masked = dict(settings)
     masked["deepseek_api_key"] = "********" if str(settings.get("deepseek_api_key") or "").strip() else ""
+    has_bridge_token = bool(str(settings.get("cloud_bridge_token") or "").strip())
+    masked["cloud_bridge_token"] = "********" if has_bridge_token else ""
+    masked["cloud_bridge_token_configured"] = has_bridge_token
     masked["default_batch_count"] = masked.get("batch_count", 1)
     masked["strict_tomato"] = masked.get("strict_tomato_layout", True)
     masked["context_mode"] = masked.get("writing_context_mode", "layered")
@@ -294,9 +300,9 @@ def save_user_settings(
             canonical_key = _SETTING_ALIASES[key]
             if canonical_key not in settings:
                 normalized[canonical_key] = value
-    for key, value in settings.items():
-        if key not in _SETTING_ALIASES:
-            normalized[key] = value
+    for key in settings:
+        if key not in _SETTING_ALIASES and key != "cloud_bridge_token_configured":
+            normalized[key] = settings[key]
 
     for key in (
         "auto_read_previous",
@@ -306,6 +312,7 @@ def save_user_settings(
         "auto_write_enabled",
         "auto_write_fallback",
         "auto_ensure_outline",
+        "cloud_bridge_enabled",
     ):
         if key in normalized and not isinstance(normalized[key], bool):
             raise ValueError(f"开关设置 {key} 必须为布尔值")
@@ -337,9 +344,20 @@ def save_user_settings(
         or not 14 <= normalized["reader_font_size"] <= 32
     ):
         raise ValueError("阅读字号必须为 14 到 32 的整数")
-    for key in ("deepseek_api_key", "deepseek_base_url", "default_effort", "deepseek_default_model", "default_model", "theme_mode"):
+    for key in (
+        "deepseek_api_key",
+        "deepseek_base_url",
+        "default_effort",
+        "deepseek_default_model",
+        "default_model",
+        "theme_mode",
+        "cloud_bridge_url",
+        "cloud_bridge_token",
+    ):
         if key in normalized and (not isinstance(normalized[key], str) or len(normalized[key]) > 4096):
             raise ValueError(f"设置项 {key} 格式或长度无效")
+    if "cloud_bridge_url" in normalized:
+        normalized["cloud_bridge_url"] = normalized["cloud_bridge_url"].strip().rstrip("/")
     if normalized.get("writing_context_mode", "layered") not in ("layered", "full"):
         raise ValueError("写作资料模式无效")
     budget = normalized.get("writing_context_chars", 64000)
@@ -351,6 +369,8 @@ def save_user_settings(
     current = get_user_settings(cfg_root)
     if normalized.get("deepseek_api_key") == "********":
         normalized["deepseek_api_key"] = current.get("deepseek_api_key", "")
+    if normalized.get("cloud_bridge_token") == "********":
+        normalized["cloud_bridge_token"] = current.get("cloud_bridge_token", "")
     current.update(normalized)
     atomic_json(cfg_root / ".user_settings.json", current)
     return current

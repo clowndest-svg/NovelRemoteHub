@@ -72,6 +72,14 @@
           <button type="button" class="ms-btn ms-btn-ghost ws-close-banner" @click="dismissAiBanner">收起</button>
         </div>
       </div>
+      <div v-if="aiResultBanner.failed && aiResultBanner.conflict" class="ws-ai-conflict" role="alert">
+        <strong>双端并发修改冲突（已保留双端原稿，未静默覆盖）：</strong>
+        <ul v-if="aiResultBanner.conflicts.length" class="ws-ai-conflict-list">
+          <li v-for="(cf, idx) in aiResultBanner.conflicts" :key="idx">
+            {{ formatConflictEntry(cf) }}
+          </li>
+        </ul>
+      </div>
       <div v-if="aiResultBanner.content || aiResultBanner.summary" class="ws-ai-banner-body">
         {{ aiResultBanner.content || aiResultBanner.summary }}
       </div>
@@ -332,16 +340,34 @@ const aiResultBanner = computed(() => {
   const running = status === "queued" || status === "running";
   const failed = status === "failed" || status === "cancelled";
   const res = t.result && typeof t.result === "object" ? t.result : {};
+  const conflicts = Array.isArray(res.conflicts) ? res.conflicts : [];
+  const conflict = Boolean(res.conflict || String(t.error || "").includes("冲突") || conflicts.length);
   return {
     title: trackedTaskTitle.value || "设定 AI 任务",
     running,
     failed,
+    conflict,
+    conflicts,
     stage: t.stage || status,
     error: t.error || "",
     summary: typeof res.summary === "string" ? res.summary : "",
     content: typeof res.content === "string" ? res.content : ""
   };
 });
+
+function formatConflictEntry(cf) {
+  if (typeof cf === "string") return cf;
+  const kindMap = {
+    chapters: "章节",
+    settings: "设定",
+    memory: "记忆",
+    extras: "插图/互动",
+    meta: "作品资料",
+    cover: "封面"
+  };
+  const label = kindMap[cf?.kind] || cf?.kind || "文件";
+  return cf?.file ? `${label}：${cf.file}` : label;
+}
 
 function stopPollingTask() {
   clearInterval(pollTimer);
@@ -710,6 +736,19 @@ defineExpose({ loadList, openDoc });
   line-height: 1.65;
   color: var(--text-secondary);
   white-space: pre-wrap;
+}
+.ws-ai-conflict {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--status-danger-bg);
+  border: 1px solid rgba(229, 57, 53, 0.25);
+  color: var(--status-danger);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.ws-ai-conflict-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
 }
 
 .ws-body {

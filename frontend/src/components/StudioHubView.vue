@@ -21,15 +21,26 @@
             <div class="studio-hero-eyebrow">墨枢作家助手</div>
             <p class="studio-hero-sub">{{ engineSummaryText }}</p>
           </div>
-          <button
-            type="button"
-            class="studio-engine-chip"
-            :class="{ warn: !hasReadyEngine }"
-            @click="emit('open-settings', 'deepseek')"
-          >
-            <span class="studio-dot" aria-hidden="true"></span>
-            <span>{{ hasReadyEngine ? readyEngineLabel : "去配置 AI 引擎" }}</span>
-          </button>
+          <div class="studio-hero-pills">
+            <button
+              type="button"
+              class="studio-engine-chip"
+              :class="{ warn: !hasReadyEngine }"
+              @click="emit('open-settings', 'deepseek')"
+            >
+              <span class="studio-dot" aria-hidden="true"></span>
+              <span>{{ hasReadyEngine ? readyEngineLabel : "去配置 AI 引擎" }}</span>
+            </button>
+            <button
+              type="button"
+              class="studio-bridge-chip"
+              :class="{ ok: bridgeOnline }"
+              @click="emit('open-settings', 'bridge')"
+            >
+              <Laptop :size="13" aria-hidden="true" />
+              <span>{{ bridgeChipLabel }}</span>
+            </button>
+          </div>
         </div>
 
         <div class="studio-kpi-grid tabular-nums">
@@ -153,6 +164,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Compass,
+  Laptop,
   PenSquare,
   Plus,
   ScrollText,
@@ -167,7 +179,8 @@ const props = defineProps({
   books: { type: Array, default: () => [] },
   engines: { type: Array, default: () => [] },
   activeTasksCount: { type: Number, default: 0 },
-  isCloud: { type: Boolean, default: false }
+  isCloud: { type: Boolean, default: false },
+  bridge: { type: Object, default: null }
 });
 
 const emit = defineEmits(["open-workspace", "create-book", "open-guide", "open-settings"]);
@@ -188,6 +201,19 @@ const sortedBooks = computed(() =>
 
 const availableEngines = computed(() => (props.engines || []).filter((e) => e?.available !== false));
 const hasReadyEngine = computed(() => availableEngines.value.length > 0);
+const bridgeOnline = computed(() =>
+  props.isCloud
+    ? Boolean(props.bridge?.online) || (props.engines || []).some((e) => e?.id !== "deepseek" && e?.available !== false)
+    : Boolean(props.bridge?.connected)
+);
+const bridgeChipLabel = computed(() => {
+  if (props.isCloud) {
+    if (bridgeOnline.value) return "电脑端在线";
+    if (props.bridge?.paired) return "电脑端离线";
+    return "配置电脑桥接";
+  }
+  return bridgeOnline.value ? "云端桥接已连" : "配置云端桥接";
+});
 const readyEngineLabel = computed(() => {
   if (!availableEngines.value.length) return "未配置引擎";
   if (availableEngines.value.length === 1) return `${availableEngines.value[0].name || availableEngines.value[0].id} 在线`;
@@ -195,7 +221,10 @@ const readyEngineLabel = computed(() => {
 });
 const engineSummaryText = computed(() => {
   if (props.isCloud) {
-    return hasReadyEngine.value ? "云端直连 DeepSeek 创作就绪" : "云端/手机端请配置 DeepSeek API Key 开启 AI 写作";
+    if (bridgeOnline.value && hasReadyEngine.value) return "电脑端桥接在线 · 支持手机遥控 Antigravity / Codex";
+    return hasReadyEngine.value
+      ? "云端直连 DeepSeek 创作就绪（电脑端当前离线）"
+      : "请配置 DeepSeek API Key 或配对电脑桥接开启 AI 写作";
   }
   return hasReadyEngine.value ? "本地多引擎直连 · 长篇记忆账本守护" : "请先唤醒本地引擎或配置 DeepSeek API Key";
 });
@@ -312,6 +341,31 @@ function openPrimaryBook(panel) {
   margin-top: 3px;
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+.studio-hero-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.studio-bridge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.studio-bridge-chip.ok {
+  background: var(--status-info-bg);
+  color: var(--status-info);
 }
 .studio-engine-chip {
   display: inline-flex;

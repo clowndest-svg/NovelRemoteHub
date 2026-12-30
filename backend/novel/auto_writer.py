@@ -7,8 +7,11 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from backend import config as app_config
+from backend.novel import bridge_store
 from backend.novel import engines as engine_facade
 from backend.novel import manager as novel_manager
+from backend.novel.engines.workspace import canonical_engine
 from backend.novel.storage import atomic_json, atomic_write
 
 STATUS_FILE_NAME = "auto_write_status.json"
@@ -55,9 +58,11 @@ def probe_engine_health(
     config_dir: Optional[Union[str, Path]] = None,
     workspace_root: Optional[Union[str, Path]] = None,
     engine_catalog: Optional[dict[str, Any]] = None,
+    is_cloud: Optional[bool] = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """直连本机探测 DeepSeek / Antigravity / Codex 引擎可用性。"""
+    """探测 DeepSeek / Antigravity / Codex 引擎可用性（云端模式联动电脑端桥接状态）。"""
     eng = (engine_id or "").strip().lower()
+    resolved_cloud = bool(app_config.IS_CLOUD if is_cloud is None else is_cloud)
 
     if eng == "deepseek":
         try:
@@ -79,9 +84,29 @@ def probe_engine_health(
         if engine_catalog is not None:
             entry = next((item for item in engine_catalog.get("engines", []) if item.get("id") == eng), None)
             if entry and entry.get("available"):
-                return True, f"{entry.get('name', eng)} 本机在线就绪", {"models_count": len(entry.get("models", []))}
+                suffix = "桌面端在线就绪" if (entry.get("remote_desktop") or resolved_cloud) else "本机在线就绪"
+                return True, f"{entry.get('name', eng)} {suffix}", {"models_count": len(entry.get("models", []))}
             reason = (entry or {}).get("error") or (entry or {}).get("reason") or f"{eng} 桌面客户端未连接"
             return False, str(reason), {"available": False}
+        if resolved_cloud:
+            if not bridge_store.is_online():
+                return (
+                    False,
+                    engine_facade.CLOUD_BRIDGE_OFFLINE_REASON,
+                    {"available": False, "bridge_online": False},
+                )
+            entry = next(
+                (item for item in bridge_store.get_engines() if str(item.get("id") or "").lower() == eng),
+                None,
+            )
+            if entry and entry.get("available"):
+                return (
+                    True,
+                    f"{entry.get('name', eng)} 桌面端在线就绪",
+                    {"models_count": len(entry.get("models", [])), "bridge_online": True},
+                )
+            reason = (entry or {}).get("reason") or (entry or {}).get("error") or f"{eng} 桌面端当前未就绪"
+            return False, str(reason), {"available": False, "bridge_online": True}
         if not workspace_root:
             return False, f"缺少书库目录，无法探测 {eng}", {"available": False}
         try:
@@ -103,6 +128,7 @@ def evaluate_engine_ladder(
     config_dir: Optional[Union[str, Path]] = None,
     workspace_root: Optional[Union[str, Path]] = None,
     engine_catalog: Optional[dict[str, Any]] = None,
+    is_cloud: Optional[bool] = None,
 ) -> tuple[Optional[str], dict[str, Any]]:
     """按优先级梯队探测引擎健康度，返回首个可用引擎及完整诊断报告。"""
     ladder = list(order) if order else ["antigravity", "codex", "deepseek"]
@@ -117,6 +143,7 @@ def evaluate_engine_ladder(
             config_dir=config_dir,
             workspace_root=workspace_root,
             engine_catalog=engine_catalog,
+            is_cloud=is_cloud,
         )
         probe_reports[eng_clean] = {
             "ok": ok,
@@ -371,6 +398,8 @@ class AutoWriterManager:
         extra_data = dict(extra or {})
         req_id = extra_data.get("daily_request_id")
         try:
+            resolved_eng = canonical_engine(engine_mode)
+            exec_mode = "remote_desktop" if (getattr(self.task_runner, "is_cloud", False) and resolved_eng in ("antigravity", "codex")) else "local"
             task = self.task_runner.submit_task(
                 book_id=book_id,
                 action="creative_instruction",
@@ -380,6 +409,7 @@ class AutoWriterManager:
                 chapter_count=chapter_count,
                 extra_data=extra_data,
                 request_id=req_id,
+                execution_mode=exec_mode,
             )
             return True, {"task_id": task["task_id"], "status": task["status"]}
         except Exception as exc:
@@ -447,6 +477,7 @@ class AutoWriterManager:
             config_dir=self.data_dir,
             workspace_root=self.books_dir,
             engine_catalog=catalog_snapshot,
+            is_cloud=bool(getattr(self.task_runner, "is_cloud", False)) if self.task_runner is not None else None,
         )
         status["probe_reports"] = probe_reports
         status["last_probe_time"] = time.time()

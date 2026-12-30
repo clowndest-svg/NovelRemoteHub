@@ -138,6 +138,54 @@ export function wakeEngine(engine, basePrefix = BASE_PREFIX) {
   );
 }
 
+/** 读取电脑端远程引擎桥接在线与配对状态 */
+export function fetchBridgeStatus(basePrefix = BASE_PREFIX) {
+  return novelJson(
+    "/bridge/status",
+    {},
+    { fallback: "读取电脑端桥接状态失败", basePrefix }
+  );
+}
+
+/** 云端/手机端生成一次性 8 位电脑配对码 */
+export function createBridgePairCode(basePrefix = BASE_PREFIX) {
+  return novelJson(
+    "/bridge/pair_code",
+    { method: "POST" },
+    { fallback: "生成电脑配对码失败", basePrefix }
+  );
+}
+
+/** Windows 桌面端输入配对码或设备通行密钥并接入云端桥接 */
+export function connectDesktopBridge(payload, basePrefix = BASE_PREFIX) {
+  return novelJson(
+    "/bridge/connect",
+    {
+      method: "POST",
+      body: payload
+    },
+    { fallback: "连接云端桥接失败", basePrefix }
+  );
+}
+
+/** Windows 桌面端立即触发云端桥接重连 */
+export function reconnectDesktopBridge(basePrefix = BASE_PREFIX) {
+  return novelJson(
+    "/bridge/reconnect",
+    { method: "POST" },
+    { fallback: "触发桥接重连失败", basePrefix }
+  );
+}
+
+/** 断开当前电脑端云端桥接配对 */
+export function disconnectDesktopBridge(basePrefix = BASE_PREFIX) {
+  return novelJson(
+    "/bridge/disconnect",
+    { method: "POST" },
+    { fallback: "断开电脑端桥接失败", basePrefix }
+  );
+}
+
 /** 丢弃并清理未合入的 AI 生成草稿（严格无体 DELETE Query 请求） */
 export function discardPendingDraft(bookId, draftId, basePrefix = BASE_PREFIX) {
   return novelJson(
@@ -272,7 +320,7 @@ export function openTasksStream({
   es.onerror = (err) => onError?.(err);
   es.onmessage = (ev) => dispatch("message", ev);
 
-  const namedEvents = ["snapshot", "task_update", "task_log", "chapter_written", "ping"];
+  const namedEvents = ["snapshot", "task_update", "task_log", "chapter_written", "bridge_status", "ping"];
   for (const name of namedEvents) {
     es.addEventListener?.(name, (ev) => dispatch(name, ev));
   }

@@ -47,6 +47,7 @@ from backend.config import (
     APP_ROOT,
     APP_VERSION,
     APP_VERSION_CODE,
+    BRIDGE_TOKEN_HEADER,
     DATA_DIR,
     DEVICE_COOKIE_MAX_AGE,
     DEVICE_COOKIE_NAME,
@@ -59,6 +60,9 @@ from backend.config import (
     get_personal_device_key,
 )
 from backend.novel import auto_writer as novel_auto_writer
+from backend.novel import bridge_client as novel_bridge_client
+from backend.novel import bridge_store as novel_bridge_store
+from backend.novel import bridge_sync as novel_bridge_sync
 from backend.novel import engines as novel_engines
 from backend.novel import illustrations as novel_illustrations
 from backend.novel import manager as novel_manager
@@ -74,12 +78,13 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEEPSEEK_DEFAULT_HOSTS = frozenset({"api.deepseek.com"})
 _MAX_COVER_UPLOAD_BYTES = 10 * 1024 * 1024
 
-# 云端方案 A 允许免 Cookie 放行的公开最小路径（含只读安装包版本检查接口）
+# 云端方案 A 允许免 Cookie 放行的公开最小路径（含只读安装包版本检查与桌面配对换票接口）
 _CLOUD_PUBLIC_PATHS = frozenset({
     "/api/health",
     "/api/version",
     "/api/device/bind",
     "/api/updates/latest",
+    "/api/bridge/pair",
 })
 # 云端方案 A 油猴只读 HMAC 令牌仅允许访问这 4 个只读发书 GET 接口（含 /api/* 与 /api/novel/* 别名）
 _FANQIE_RO_GET_PATHS = frozenset({
@@ -97,6 +102,7 @@ _RUNNER_LOCK = threading.Lock()
 _TASK_RUNNER: Optional[Any] = None
 _AUTO_WRITER: Optional[Any] = None
 _DESKTOP_UPDATER: Optional[app_updater.DesktopUpdater] = None
+_DESKTOP_BRIDGE: Optional[novel_bridge_client.DesktopCloudBridge] = None
 _LEGACY_BRIDGE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 
 
@@ -287,6 +293,21 @@ def get_desktop_updater() -> app_updater.DesktopUpdater:
         return _DESKTOP_UPDATER
 
 
+def get_desktop_bridge() -> novel_bridge_client.DesktopCloudBridge:
+    """懒加载桌面端出站 HTTPS 云端桥接客户端。"""
+    global _DESKTOP_BRIDGE
+    with _RUNNER_LOCK:
+        if _DESKTOP_BRIDGE is None:
+            _DESKTOP_BRIDGE = novel_bridge_client.DesktopCloudBridge(
+                data_dir=_settings_dir(),
+                books_dir=NOVELS_DIR,
+                task_runner=get_task_runner(),
+                db_module=db,
+                is_cloud=IS_CLOUD,
+            )
+        return _DESKTOP_BRIDGE
+
+
 def _detect_legacy_bridge_warning(force: bool = False) -> dict[str, Any]:
     """在桌面端探测旧 local_bridge.py / launch_daemon.py 存活冲突，供 /api/health 告警。"""
     if IS_CLOUD:
@@ -328,6 +349,7 @@ async def lifespan(app_instance: FastAPI):
     db.sync_novels_from_disk(force=True)
     db.migrate_from_unified_db_once()
     runner = get_task_runner()
+    novel_bridge_store.set_status_listener(runner.publish_bridge_status)
     try:
         runner.recover_on_startup()
     except Exception:
@@ -336,7 +358,36 @@ async def lifespan(app_instance: FastAPI):
         get_desktop_updater().start_background_polling()
     except Exception:
         pass
+
+    lease_task: Optional[asyncio.Task[Any]] = None
+    if IS_CLOUD:
+        async def _bridge_lease_watchdog() -> None:
+            while True:
+                await asyncio.sleep(10.0)
+                try:
+                    await anyio.to_thread.run_sync(novel_bridge_store.check_stale_leases, runner)
+                except Exception:
+                    pass
+
+        lease_task = asyncio.create_task(_bridge_lease_watchdog())
+    else:
+        try:
+            get_desktop_bridge().start_if_configured()
+        except Exception:
+            pass
+
     yield
+    if lease_task is not None:
+        lease_task.cancel()
+        try:
+            await lease_task
+        except asyncio.CancelledError:
+            pass
+    try:
+        if _DESKTOP_BRIDGE is not None:
+            _DESKTOP_BRIDGE.stop()
+    except Exception:
+        pass
     try:
         if _DESKTOP_UPDATER is not None:
             _DESKTOP_UPDATER.stop_background_polling()
@@ -352,6 +403,7 @@ async def lifespan(app_instance: FastAPI):
             _TASK_RUNNER.shutdown(wait=False)
     except Exception:
         pass
+    novel_bridge_store.set_status_listener(None)
     redis_mgr.shutdown()
 
 
@@ -490,6 +542,18 @@ class NovelStudioSecurityMiddleware:
                 await _send_json(send, 403, {"detail": "安全拦截：写接口仅允许 JSON、multipart/form-data 或无体触发请求"})
                 return
 
+        # 4a-bridge. 云端桌面桥接协议接口（/api/bridge/*，除 /pair 外一律强校验 X-Bridge-Token，即使未配置 PERSONAL_DEVICE_KEY）
+        is_bridge_path = effective_path.startswith("/api/bridge/")
+        if is_cloud and is_bridge_path and effective_path != "/api/bridge/pair":
+            bridge_tok = headers.get(BRIDGE_TOKEN_HEADER.lower(), "").strip()
+            if not novel_bridge_store.verify_bridge_token(bridge_tok):
+                await _send_json(
+                    send,
+                    401,
+                    {"ok": False, "code": "BRIDGE_UNAUTHORIZED", "detail": "桌面桥接令牌无效或已断开"},
+                )
+                return
+
         # 4. 云端方案 A 设备通行证门禁（仅在 NOVEL_HUB_CLOUD_MODE=1 且配置 PERSONAL_DEVICE_KEY 时启用）
         device_key = get_personal_device_key() if is_cloud else ""
         if is_cloud and device_key:
@@ -516,8 +580,8 @@ class NovelStudioSecurityMiddleware:
                 await _send_redirect(send, "/novel/")
                 return
 
-            # 4c. 公开最小路径放行（含只读安装包版本检查与二进制流下载）
-            is_public = effective_path in _CLOUD_PUBLIC_PATHS or (
+            # 4c. 公开最小路径放行（含只读安装包版本检查、二进制流下载与已验签的桥接路由）
+            is_public = effective_path in _CLOUD_PUBLIC_PATHS or is_bridge_path or (
                 method in ("GET", "HEAD") and effective_path.startswith("/api/updates/download/")
             )
             if not is_public:
@@ -691,6 +755,60 @@ class ConfirmChapterExtrasReq(BaseModel):
     file: Optional[str] = None
     confirm_notes: bool = True
     confirm_illustrations: bool = True
+
+
+class BridgeConnectReq(BaseModel):
+    code_or_key: str = ""
+    cloud_url: str = ""
+    auth_mode: str = "auto"
+
+
+class BridgePairReq(BaseModel):
+    code: str = ""
+    desktop_id: str = ""
+    desktop_name: str = ""
+    app_version: str = ""
+
+
+class BridgePollReq(BaseModel):
+    desktop_id: str = ""
+    desktop_name: str = ""
+    app_version: str = ""
+    engines: Optional[list[dict[str, Any]]] = None
+    engines_updated_at: float = 0.0
+    active_task_ids: list[str] = Field(default_factory=list)
+    active_book_ids: list[str] = Field(default_factory=list)
+    available_slots: int = 4
+    refresh_ack: bool = False
+    wait_seconds: float = 20.0
+
+
+class BridgeWakeResultReq(BaseModel):
+    wake_id: str = ""
+    engine: str = ""
+    ok: bool = False
+    message: str = ""
+    engines: Optional[list[dict[str, Any]]] = None
+
+
+class BridgeProgressReq(BaseModel):
+    stage: Optional[str] = None
+    progress: Optional[int] = None
+    logs: list[str] = Field(default_factory=list)
+    heartbeat_only: bool = False
+
+
+class BridgeCompleteReq(BaseModel):
+    result: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+    sync_revision: str = ""
+
+
+class BridgeFailReq(BaseModel):
+    error: str = ""
+    conflict: bool = False
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    cancelled: bool = False
 
 
 # ================= SSRF 校验辅助（保护 DeepSeek 密钥与内网） =================
@@ -1170,14 +1288,16 @@ def api_novel_books() -> dict[str, Any]:
 @app.post("/api/novel/books")
 @app.post("/api/novel/books/create")
 def api_novel_create_book(req: CreateBookReq) -> dict[str, Any]:
+    init_exec_mode = "local"
     if req.init_ai_settings:
         init_eng = novel_engines.canonical_engine(req.engine or "deepseek")
         if IS_CLOUD and init_eng in ("antigravity", "codex"):
-            label = "Antigravity" if init_eng == "antigravity" else "ChatGPT（Codex）"
-            raise HTTPException(
-                status_code=400,
-                detail=f"云端模式暂不支持本地桌面引擎 {label}，请先切换为「DeepSeek (官方直连 API)」并在全局设置中配置 API Key。",
-            )
+            if not novel_bridge_store.is_online():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Windows 电脑桌面端当前离线，无法使用 Antigravity / ChatGPT (Codex)。请先打开电脑端「墨枢书阁」保持在线，或切换 DeepSeek API。",
+                )
+            init_exec_mode = "remote_desktop"
     try:
         created = novel_manager.create_book(
             req.title.strip(),
@@ -1223,6 +1343,7 @@ def api_novel_create_book(req: CreateBookReq) -> dict[str, Any]:
                     "author": n_author,
                     "description": n_desc,
                 },
+                execution_mode=init_exec_mode,
             )
             init_task_id = str(task.get("task_id") or "")
         except Exception:
@@ -2004,39 +2125,52 @@ def api_novel_outline_check(book: str, count: int = 1) -> dict[str, Any]:
 @app.get("/api/novel/engines")
 async def api_novel_engines() -> dict[str, Any]:
     data = await anyio.to_thread.run_sync(get_task_runner().discover_engines, False)
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "engines": list(data.get("engines") or []),
         "updated_at": float(data.get("updated_at") or time.time()),
         "is_cloud": bool(IS_CLOUD),
     }
+    if "bridge" in data:
+        out["bridge"] = data["bridge"]
+    return out
 
 
 @app.post("/api/novel/engines/refresh")
 async def api_novel_engines_refresh() -> dict[str, Any]:
-    data = await anyio.to_thread.run_sync(get_task_runner().discover_engines, True)
-    return {
+    runner = get_task_runner()
+    if IS_CLOUD and novel_bridge_store.is_online():
+        await novel_bridge_store.async_request_refresh_and_wait(timeout=3.0)
+        runner.invalidate_engine_cache()
+    data = await anyio.to_thread.run_sync(runner.discover_engines, True)
+    out: dict[str, Any] = {
         "ok": True,
         "engines": list(data.get("engines") or []),
         "updated_at": float(data.get("updated_at") or time.time()),
         "is_cloud": bool(IS_CLOUD),
     }
+    if "bridge" in data:
+        out["bridge"] = data["bridge"]
+    return out
 
 
 @app.post("/api/novel/engines/wake")
 async def api_novel_engines_wake(req: WakeEngineReq) -> dict[str, Any]:
-    """异步唤醒或探测指定 AI 创作引擎连通性。"""
+    """异步唤醒或探测指定 AI 创作引擎连通性（云端模式经桌面桥接透传执行）。"""
     eng = novel_engines.canonical_engine(req.engine)
 
-    # 云端 Linux 环境无法拉起 Windows 桌面本地客户端，直接给出可操作提示
     if IS_CLOUD and eng in ("antigravity", "codex"):
-        label = "Antigravity" if eng == "antigravity" else "ChatGPT（Codex）"
-        return {
-            "ok": False,
-            "engine": eng,
-            "desktop_only": True,
-            "message": f"{label} 仅支持在 Windows 桌面客户端本机运行；手机/云端请切换「DeepSeek (官方直连 API)」并在全局设置中启用并配置 API Key。",
-        }
+        if not novel_bridge_store.is_online():
+            return {
+                "ok": False,
+                "engine": eng,
+                "bridge_offline": True,
+                "message": "Windows 电脑桌面端当前离线，无法唤醒本地引擎。请先启动电脑端「墨枢书阁」并确认桥接在线。",
+            }
+        res = await novel_bridge_store.async_request_wake(eng, timeout=20.0)
+        if res.get("ok") and not res.get("pending"):
+            get_task_runner().invalidate_engine_cache()
+        return {**res, "remote_desktop": True}
 
     def _do_wake() -> tuple[bool, str]:
         if eng == "codex":
@@ -2074,12 +2208,14 @@ def api_novel_submit_task(req: SubmitTaskReq) -> dict[str, Any]:
     bpath, _ = _book_path(req.book_id)
     book_id = Path(bpath).name
     resolved_eng = novel_engines.canonical_engine(req.engine)
+    execution_mode = "local"
     if IS_CLOUD and resolved_eng in ("antigravity", "codex"):
-        label = "Antigravity" if resolved_eng == "antigravity" else "ChatGPT（Codex）"
-        raise HTTPException(
-            status_code=400,
-            detail=f"云端模式暂不支持本地桌面引擎 {label}，请先切换为「DeepSeek (官方直连 API)」并在全局设置中配置 API Key。",
-        )
+        if not novel_bridge_store.is_online():
+            raise HTTPException(
+                status_code=400,
+                detail="Windows 电脑桌面端当前离线，无法使用 Antigravity / ChatGPT (Codex)。请先打开电脑端「墨枢书阁」保持在线，或切换 DeepSeek API。",
+            )
+        execution_mode = "remote_desktop"
     if resolved_eng == "deepseek":
         ds_cfg = novel_engines.deepseek.get_deepseek_config(_settings_dir())
         if not ds_cfg.get("enabled"):
@@ -2118,6 +2254,7 @@ def api_novel_submit_task(req: SubmitTaskReq) -> dict[str, Any]:
             chapter_count=req.count,
             extra_data=extra_data,
             reject_if_busy=True,
+            execution_mode=execution_mode,
         )
     except (novel_story_memory.BookLockedError, novel_task_runner.BookBusyError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2138,6 +2275,8 @@ def api_novel_cancel_task(task_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="未找到该任务") from None
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if IS_CLOUD or res.get("execution_mode") == "remote_desktop":
+        novel_bridge_store.enqueue_cancel(task_id)
     return {"ok": True, "task_id": task_id, "status": str(res.get("status") or "cancelled"), **res}
 
 
@@ -2505,13 +2644,246 @@ def api_novel_save_app_settings(payload: dict[str, Any]) -> dict[str, Any]:
     merged = {**current, **payload}
     if payload.get("deepseek_api_key") == "********":
         merged["deepseek_api_key"] = current.get("deepseek_api_key", "")
+    if payload.get("cloud_bridge_token") == "********":
+        merged["cloud_bridge_token"] = current.get("cloud_bridge_token", "")
     try:
         saved = novel_manager.save_user_settings(merged, cfg_dir)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 设置变更（如开启/更新 DeepSeek API Key）后立即失效引擎探测缓存，避免 30s 延迟
     get_task_runner().invalidate_engine_cache()
+    if not IS_CLOUD and any(k.startswith("cloud_bridge_") for k in payload):
+        try:
+            get_desktop_bridge().on_settings_updated()
+        except Exception:
+            pass
     return {"ok": True, "settings": novel_manager.public_settings(saved)}
+
+
+# ================= 6b. 云端-桌面端安全桥接管理与同步协议接口 =================
+
+
+@app.get("/api/novel/bridge/status")
+def api_novel_bridge_status() -> dict[str, Any]:
+    if IS_CLOUD:
+        return {**novel_bridge_store.get_status(task_runner=get_task_runner()), "is_cloud": True}
+    return {**get_desktop_bridge().get_status(), "is_cloud": False}
+
+
+@app.post("/api/novel/bridge/pair_code")
+def api_novel_bridge_pair_code() -> dict[str, Any]:
+    if not IS_CLOUD:
+        raise HTTPException(status_code=400, detail="仅云端模式可生成电脑配对码")
+    return novel_bridge_store.create_pair_code()
+
+
+@app.post("/api/novel/bridge/connect")
+async def api_novel_bridge_connect(req: BridgeConnectReq) -> dict[str, Any]:
+    if IS_CLOUD:
+        raise HTTPException(status_code=400, detail="云端模式无需主动发起桌面连接")
+    try:
+        status = await anyio.to_thread.run_sync(
+            lambda: get_desktop_bridge().connect(
+                req.code_or_key,
+                cloud_url=req.cloud_url,
+                auth_mode=req.auth_mode,
+            )
+        )
+        return status
+    except novel_bridge_store.BridgeRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except novel_bridge_store.BridgeUnauthorizedError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except novel_bridge_store.BridgePairError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "code": exc.code, "detail": str(exc)})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"连接云端失败：{exc}") from exc
+
+
+@app.post("/api/novel/bridge/reconnect")
+async def api_novel_bridge_reconnect() -> dict[str, Any]:
+    if IS_CLOUD:
+        raise HTTPException(status_code=400, detail="云端模式不支持此操作")
+    try:
+        return await anyio.to_thread.run_sync(get_desktop_bridge().reconnect)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/novel/bridge/disconnect")
+async def api_novel_bridge_disconnect() -> dict[str, Any]:
+    if IS_CLOUD:
+        return novel_bridge_store.disconnect(task_runner=get_task_runner())
+    return await anyio.to_thread.run_sync(get_desktop_bridge().disconnect)
+
+
+@app.post("/api/bridge/pair")
+def api_bridge_pair(req: BridgePairReq) -> Any:
+    try:
+        return novel_bridge_store.exchange_pair_code(
+            req.code,
+            desktop_id=req.desktop_id,
+            desktop_name=req.desktop_name,
+            app_version=req.app_version,
+        )
+    except novel_bridge_store.BridgeRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except novel_bridge_store.BridgePairError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "code": exc.code, "detail": str(exc)})
+
+
+@app.post("/api/bridge/poll")
+async def api_bridge_poll(req: BridgePollReq) -> dict[str, Any]:
+    runner = get_task_runner()
+    first = novel_bridge_store.record_poll(
+        desktop_id=req.desktop_id,
+        desktop_name=req.desktop_name,
+        app_version=req.app_version,
+        engines=req.engines,
+        engines_updated_at=req.engines_updated_at,
+        active_task_ids=req.active_task_ids,
+        active_book_ids=req.active_book_ids,
+        available_slots=req.available_slots,
+        refresh_ack=req.refresh_ack,
+        task_runner=runner,
+    )
+    if (
+        req.wait_seconds <= 0
+        or first.get("tasks")
+        or first.get("wake_requests")
+        or first.get("cancel_task_ids")
+        or first.get("refresh_engines")
+    ):
+        return first
+
+    await novel_bridge_store.wait_for_work(timeout=req.wait_seconds, task_runner=runner)
+    return novel_bridge_store.record_poll(
+        desktop_id=req.desktop_id,
+        desktop_name=req.desktop_name,
+        app_version=req.app_version,
+        active_task_ids=req.active_task_ids,
+        active_book_ids=req.active_book_ids,
+        available_slots=req.available_slots,
+        task_runner=runner,
+    )
+
+
+@app.post("/api/bridge/wake_result")
+def api_bridge_wake_result(req: BridgeWakeResultReq) -> dict[str, Any]:
+    res = novel_bridge_store.resolve_wake(
+        req.wake_id,
+        ok=req.ok,
+        message=req.message,
+        engines=req.engines,
+    )
+    if req.engines is not None:
+        get_task_runner().invalidate_engine_cache()
+    return {"ok": True, **res}
+
+
+@app.post("/api/bridge/tasks/{task_id}/progress")
+def api_bridge_task_progress(task_id: str, req: BridgeProgressReq) -> dict[str, Any]:
+    try:
+        return get_task_runner().update_remote_progress(
+            task_id,
+            stage=req.stage,
+            progress=req.progress,
+            logs=req.logs,
+            heartbeat_only=req.heartbeat_only,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="未找到远程任务") from None
+    except novel_bridge_store.BridgeStaleTaskError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/bridge/tasks/{task_id}/complete")
+def api_bridge_task_complete(task_id: str, req: BridgeCompleteReq) -> dict[str, Any]:
+    try:
+        snap = get_task_runner().complete_remote_task(
+            task_id,
+            result=req.result,
+            summary=req.summary,
+            sync_revision=req.sync_revision,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="未找到远程任务") from None
+    except novel_bridge_store.BridgeStaleTaskError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "task": snap}
+
+
+@app.post("/api/bridge/tasks/{task_id}/fail")
+def api_bridge_task_fail(task_id: str, req: BridgeFailReq) -> dict[str, Any]:
+    try:
+        snap = get_task_runner().fail_remote_task(
+            task_id,
+            error=req.error,
+            conflict=req.conflict,
+            conflicts=req.conflicts,
+            cancelled=req.cancelled,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="未找到远程任务") from None
+    except novel_bridge_store.BridgeStaleTaskError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "task": snap}
+
+
+@app.get("/api/bridge/books/{book_id}/manifest")
+def api_bridge_book_manifest(book_id: str) -> dict[str, Any]:
+    try:
+        clean_book = novel_storage.safe_component(book_id.strip())
+        bpath = Path(novel_storage.within(NOVELS_DIR, clean_book))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not bpath.is_dir():
+        return {"ok": True, "exists": False, "book_id": clean_book, "snapshot": None}
+    snap = novel_bridge_sync.full_book_snapshot(bpath)
+    return {"ok": True, "exists": True, "book_id": clean_book, "snapshot": snap}
+
+
+@app.get("/api/bridge/books/{book_id}/document")
+def api_bridge_book_document(book_id: str, kind: str, file: str = "") -> dict[str, Any]:
+    try:
+        clean_book = novel_storage.safe_component(book_id.strip())
+        bpath = Path(novel_storage.within(NOVELS_DIR, clean_book))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not bpath.is_dir():
+        raise HTTPException(status_code=404, detail="作品不存在")
+    try:
+        return novel_bridge_sync.read_document(bpath, kind, file)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/bridge/books/{book_id}/push")
+def api_bridge_book_push(book_id: str, payload: dict[str, Any]) -> Any:
+    runner = get_task_runner()
+    task_id = str(payload.get("task_id") or "remote_sync")
+    try:
+        res = novel_bridge_sync.apply_remote_push(
+            NOVELS_DIR,
+            book_id,
+            task_id,
+            payload,
+            db_module=db,
+            sse_publisher=runner.publish_chapter_written,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except novel_story_memory.BookLockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("conflict"):
+        return JSONResponse(status_code=409, content=res)
+    return res
 
 
 @app.post("/api/novel/test_deepseek")

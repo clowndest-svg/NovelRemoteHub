@@ -463,6 +463,7 @@ const props = defineProps({
   bookId: { type: String, required: true },
   bookTitle: { type: String, default: "" },
   chapters: { type: Array, default: () => [] },
+  engines: { type: Array, default: () => [] },
   defaultEngine: { type: String, default: "deepseek" }
 });
 
@@ -794,7 +795,7 @@ async function dispatchAiPolish() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.ok === false) {
-      emit("toast", formatApiError(res, data, "AI 精修派发失败"));
+      emit("toast", formatDispatchFailure(res, data, "AI 精修派发失败"));
       return;
     }
     emit("task-dispatched", data.task || { task_id: data.task_id });
@@ -878,7 +879,7 @@ async function submitChapterRepair() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.ok === false) {
-      emit("toast", formatApiError(res, data, "驳回重构任务派发失败"));
+      emit("toast", formatDispatchFailure(res, data, "驳回重构任务派发失败"));
       return;
     }
     closeRepairModal();
@@ -958,7 +959,7 @@ async function dispatchNotesOnlyTask() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.ok === false) {
-      emit("toast", formatApiError(res, data, "派发互动文案生成失败"));
+      emit("toast", formatDispatchFailure(res, data, "派发互动文案生成失败"));
       return;
     }
     emit("task-dispatched", data.task || { task_id: data.task_id });
@@ -970,8 +971,40 @@ async function dispatchNotesOnlyTask() {
   }
 }
 
+function resolveIllustrationEngine() {
+  const list = Array.isArray(props.engines) ? props.engines : [];
+  const remoteIds = ["antigravity", "codex"];
+  if (!list.length) {
+    return remoteIds.includes(props.defaultEngine) ? props.defaultEngine : "antigravity";
+  }
+  const preferred = list.find(
+    (e) => e?.id === props.defaultEngine && remoteIds.includes(e.id) && e.available !== false
+  );
+  if (preferred) return preferred.id;
+  const online = list.find((e) => remoteIds.includes(e?.id) && e.available !== false);
+  if (online) return online.id;
+  return "";
+}
+
+function formatDispatchFailure(res, data, fallback) {
+  const base = formatApiError(res, data, fallback);
+  if (data?.conflict && Array.isArray(data?.conflicts) && data.conflicts.length) {
+    const names = data.conflicts.map((c) => c?.file || c?.kind || String(c)).join("、");
+    return `${base}（冲突文件：${names}）`;
+  }
+  return base;
+}
+
 async function dispatchIllustTask() {
   if (dispatchingAi.value || !targetRelPath.value) return;
+  const illuEngine = resolveIllustrationEngine();
+  if (!illuEngine) {
+    emit(
+      "toast",
+      "AI 绘制插图需使用 Antigravity 或 Codex，当前电脑端离线或引擎未就绪，请先打开电脑端并连接桥接。"
+    );
+    return;
+  }
   dispatchingAi.value = true;
   try {
     const res = await novelApiFetch("/tasks", {
@@ -980,14 +1013,14 @@ async function dispatchIllustTask() {
       body: JSON.stringify({
         book_id: props.bookId,
         workflow: "extras",
-        engine: props.defaultEngine || "deepseek",
+        engine: illuEngine,
         target_rel_path: targetRelPath.value,
         params: { image_count: illustCount.value }
       })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.ok === false) {
-      emit("toast", formatApiError(res, data, "派发插图绘制任务失败"));
+      emit("toast", formatDispatchFailure(res, data, "派发插图绘制任务失败"));
       return;
     }
     emit("task-dispatched", data.task || { task_id: data.task_id });

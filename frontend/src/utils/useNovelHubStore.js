@@ -13,6 +13,18 @@ export function useNovelHubStore({ onChapterWritten, showToast }) {
   const engines = ref([]);
   const tasks = ref([]);
   const sseConnected = ref(false);
+  const bridge = reactive({
+    online: false,
+    paired: false,
+    desktop_name: "",
+    last_seen_at: 0,
+    status: "idle",
+    enabled: false,
+    connected: false,
+    cloud_url: "",
+    last_error: "",
+    active_remote_tasks: 0
+  });
 
   let sseHandle = null;
 
@@ -55,6 +67,24 @@ export function useNovelHubStore({ onChapterWritten, showToast }) {
     }
   }
 
+  function applyBridgeState(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (typeof payload.online === "boolean") bridge.online = payload.online;
+    if (typeof payload.paired === "boolean") bridge.paired = payload.paired;
+    if (typeof payload.desktop_name === "string") bridge.desktop_name = payload.desktop_name;
+    if (payload.last_seen_at !== undefined && Number.isFinite(Number(payload.last_seen_at))) {
+      bridge.last_seen_at = Number(payload.last_seen_at);
+    }
+    if (typeof payload.status === "string" && payload.status) bridge.status = payload.status;
+    if (typeof payload.enabled === "boolean") bridge.enabled = payload.enabled;
+    if (typeof payload.connected === "boolean") bridge.connected = payload.connected;
+    if (typeof payload.cloud_url === "string") bridge.cloud_url = payload.cloud_url;
+    if (typeof payload.last_error === "string") bridge.last_error = payload.last_error;
+    if (payload.active_remote_tasks !== undefined && Number.isFinite(Number(payload.active_remote_tasks))) {
+      bridge.active_remote_tasks = Number(payload.active_remote_tasks);
+    }
+  }
+
   async function fetchEngines({ refresh = false } = {}) {
     try {
       const res = refresh
@@ -63,10 +93,33 @@ export function useNovelHubStore({ onChapterWritten, showToast }) {
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         engines.value = Array.isArray(data.engines) ? data.engines : [];
+        if (data.bridge && typeof data.bridge === "object") {
+          applyBridgeState(data.bridge);
+        }
         return engines.value;
       }
     } catch {}
     return engines.value;
+  }
+
+  async function refreshBridgeStatus() {
+    try {
+      const res = await novelApiFetch("/bridge/status");
+      if (!res.ok) return bridge;
+      const data = await res.json().catch(() => ({}));
+      if (
+        data &&
+        data.ok !== false &&
+        (data.bridge ||
+          data.online !== undefined ||
+          data.connected !== undefined ||
+          data.paired !== undefined ||
+          data.status !== undefined)
+      ) {
+        applyBridgeState(data.bridge || data);
+      }
+    } catch {}
+    return bridge;
   }
 
   async function fetchTasks() {
@@ -122,6 +175,9 @@ export function useNovelHubStore({ onChapterWritten, showToast }) {
         } else if (type === "chapter_written") {
           void fetchBooks();
           onChapterWritten?.();
+        } else if (type === "bridge_status") {
+          applyBridgeState(data.bridge || data);
+          void fetchEngines({ refresh: false });
         }
       }
     });
@@ -172,7 +228,7 @@ export function useNovelHubStore({ onChapterWritten, showToast }) {
         bootError.value = "无法连接墨枢书阁服务";
         return;
       }
-      await Promise.all([fetchBooks(), fetchEngines(), fetchTasks()]);
+      await Promise.all([fetchBooks(), fetchEngines(), fetchTasks(), refreshBridgeStatus()]);
       connectTasksStream();
     } finally {
       booting.value = false;
@@ -194,10 +250,12 @@ export function useNovelHubStore({ onChapterWritten, showToast }) {
     engines,
     tasks,
     sseConnected,
+    bridge,
     activeTasksCount,
     connectionLabel,
     fetchBooks,
     fetchEngines,
+    refreshBridgeStatus,
     fetchTasks,
     toggleShelf,
     togglePin,

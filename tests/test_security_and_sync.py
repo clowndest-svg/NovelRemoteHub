@@ -429,7 +429,7 @@ class SecurityAndPlatformTests(unittest.TestCase):
         self.assertIn("allowed-hosts.conf", text_sh)
 
     def test_cloud_engines_wake_and_settings_cache_invalidation(self) -> None:
-        """验证云端引擎标记 desktop_only、唤醒清晰提示、非法设置返回 400 及保存设置立即失效引擎缓存。"""
+        """验证云端桥接离线引擎提示、唤醒离线提示、非法设置返回 400 及保存设置立即失效引擎缓存。"""
         with offline_hub(cloud_mode=True, device_key="cloud-test-secret-key-01") as (_root, _cfg, _db, app_mod, runner):
             jar = http.cookiejar.CookieJar()
             st_bind, bind_doc = self.req_json(
@@ -444,7 +444,7 @@ class SecurityAndPlatformTests(unittest.TestCase):
             self.assertEqual(st_bind, 200)
             self.assertTrue(bind_doc["ok"])
 
-            # 1. 首次拉取引擎列表：云端模式下 antigravity / codex 标注 desktop_only 且提示清晰
+            # 1. 首次拉取引擎列表：云端模式下未连接电脑端桥接时明确标注 bridge_online=False 且允许后续远程桥接（desktop_only=False）
             st_eng, eng_doc = self.req_json(
                 app_mod.app,
                 runner,
@@ -455,14 +455,18 @@ class SecurityAndPlatformTests(unittest.TestCase):
             )
             self.assertEqual(st_eng, 200)
             self.assertTrue(eng_doc["is_cloud"])
+            self.assertFalse(eng_doc["bridge"]["online"])
             by_id = {e["id"]: e for e in eng_doc["engines"]}
             self.assertFalse(by_id["deepseek"]["available"])
             self.assertFalse(by_id["antigravity"]["available"])
-            self.assertTrue(by_id["antigravity"].get("desktop_only"))
-            self.assertIn("Windows 桌面客户端", by_id["antigravity"]["reason"])
-            self.assertTrue(by_id["codex"].get("desktop_only"))
+            self.assertFalse(by_id["antigravity"].get("desktop_only"))
+            self.assertTrue(by_id["antigravity"].get("remote_desktop"))
+            self.assertFalse(by_id["antigravity"].get("bridge_online"))
+            self.assertIn("离线", by_id["antigravity"]["reason"])
+            self.assertFalse(by_id["codex"].get("desktop_only"))
+            self.assertFalse(by_id["codex"].get("bridge_online"))
 
-            # 2. 云端唤醒本地桌面引擎快速返回可操作说明，不尝试拉起 exe
+            # 2. 电脑端离线时唤醒本地桌面引擎快速返回可操作离线说明，不尝试拉起 exe
             st_wake, wake_doc = self.req_json(
                 app_mod.app,
                 runner,
@@ -474,10 +478,10 @@ class SecurityAndPlatformTests(unittest.TestCase):
             )
             self.assertEqual(st_wake, 200)
             self.assertFalse(wake_doc["ok"])
-            self.assertTrue(wake_doc.get("desktop_only"))
-            self.assertIn("DeepSeek", wake_doc["message"])
+            self.assertTrue(wake_doc.get("bridge_offline"))
+            self.assertIn("离线", wake_doc["message"])
 
-            # 3. 云端直接提交桌面引擎创作任务或 AI 初始化建书返回 400 明确提示（而非入队后失败）
+            # 3. 电脑端离线时提交桌面引擎创作任务或 AI 初始化建书返回 400 明确离线提示（而非入队后失败）
             st_init_bad, init_bad_doc = self.req_json(
                 app_mod.app,
                 runner,
@@ -488,7 +492,7 @@ class SecurityAndPlatformTests(unittest.TestCase):
                 scheme="https",
             )
             self.assertEqual(st_init_bad, 400)
-            self.assertIn("DeepSeek", init_bad_doc.get("detail", ""))
+            self.assertIn("离线", init_bad_doc.get("detail", ""))
 
             st_bk, _ = self.req_json(
                 app_mod.app,

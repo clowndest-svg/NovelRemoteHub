@@ -45,6 +45,7 @@
             <div class="tc-title-wrap">
               <strong class="tc-book">{{ bookTitleFor(task.book_id) }}</strong>
               <span class="tc-wf">{{ workflowName(task.workflow) }}</span>
+              <span v-if="isRemoteDesktopTask(task)" class="tc-mode-tag">电脑端执行</span>
             </div>
             <span class="tc-status" :class="task.status">{{ statusName(task.status) }}</span>
           </div>
@@ -60,7 +61,12 @@
             <div class="tc-bar-fill" :style="{ width: `${Math.max(6, Math.min(100, task.progress || 0))}%` }"></div>
           </div>
 
-          <p v-if="task.error" class="tc-error">{{ task.error }}</p>
+          <div v-if="task.error || task.result?.conflict" class="tc-error" role="alert">
+            <p>{{ task.error || "检测到双端并发修改冲突，已保留双端原稿（未静默覆盖）。" }}</p>
+            <ul v-if="conflictFilesFor(task).length" class="tc-conflict-list">
+              <li v-for="(cf, idx) in conflictFilesFor(task)" :key="idx">{{ cf }}</li>
+            </ul>
+          </div>
 
           <pre v-if="(task.logs || []).length" class="tc-logs">{{ (task.logs || []).slice(-6).join("\n") }}</pre>
 
@@ -147,6 +153,28 @@ function workflowName(wf) {
 
 function statusName(st) {
   return { queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" }[st] || st;
+}
+
+function isRemoteDesktopTask(task) {
+  return task?.execution_mode === "remote_desktop" || task?.params?.execution_mode === "remote_desktop";
+}
+
+function conflictFilesFor(task) {
+  const list = task?.result?.conflicts;
+  if (!Array.isArray(list)) return [];
+  const kindMap = {
+    chapters: "章节",
+    settings: "设定",
+    memory: "记忆",
+    extras: "插图/互动",
+    meta: "作品资料",
+    cover: "封面"
+  };
+  return list.map((item) => {
+    if (typeof item === "string") return item;
+    const label = kindMap[item?.kind] || item?.kind || "文件";
+    return item?.file ? `${label}：${item.file}` : label;
+  });
 }
 </script>
 
@@ -331,6 +359,15 @@ function statusName(st) {
   background: var(--bg-elevated);
   color: var(--text-secondary);
 }
+.tc-mode-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--status-info-bg);
+  color: var(--status-info);
+}
 .tc-status {
   flex-shrink: 0;
   font-size: 11.5px;
@@ -376,6 +413,14 @@ function statusName(st) {
   font-size: 12.5px;
   color: var(--status-danger);
   line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tc-conflict-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
 }
 .tc-logs {
   margin: 0;

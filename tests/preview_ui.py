@@ -243,6 +243,22 @@ def _init_fixture() -> dict[str, Any]:
         },
         "pending_drafts": {},
         "notes": {},
+        "bridge": {
+            "is_cloud": True,
+            "online": True,
+            "stale": False,
+            "paired": True,
+            "desktop_id": "preview-desktop-01",
+            "desktop_name": "DESKTOP-PREVIEW",
+            "app_version": "3.3.0",
+            "last_seen_at": NOW,
+            "status": "connected",
+            "enabled": True,
+            "connected": True,
+            "cloud_url": "https://scientificexploration.art/novel",
+            "last_error": "",
+            "active_remote_tasks": 0,
+        },
     }
 
 
@@ -254,9 +270,9 @@ def health() -> dict[str, Any]:
     return {
         "ok": True,
         "app_name": "墨枢书阁",
-        "version": "3.1.0",
-        "version_code": 30100,
-        "is_cloud": False,
+        "version": "3.3.0",
+        "version_code": 30300,
+        "is_cloud": bool(STATE["bridge"]["is_cloud"]),
         "local_db_healthy": True,
         "redis_mode": "memory",
         "books_count": len(STATE["books"]),
@@ -270,8 +286,8 @@ def health() -> dict[str, Any]:
 def version() -> dict[str, Any]:
     return {
         "ok": True,
-        "version": "3.1.0",
-        "version_code": 30100,
+        "version": "3.3.0",
+        "version_code": 30300,
         "app_name": "墨枢书阁",
         "apk_version": "2.5.1",
         "versionCode": 28,
@@ -285,8 +301,8 @@ def updates_latest() -> dict[str, Any]:
     return {
         "ok": True,
         "app_name": "墨枢书阁",
-        "server_version": "3.1.0",
-        "server_version_code": 30100,
+        "server_version": "3.3.0",
+        "server_version_code": 30300,
         "checked_at": int(time.time()),
         "windows": None,
         "android": None,
@@ -300,15 +316,15 @@ def updates_latest() -> dict[str, Any]:
 def update_status_mock() -> dict[str, Any]:
     return {
         "ok": True,
-        "is_cloud": False,
+        "is_cloud": bool(STATE["bridge"]["is_cloud"]),
         "status": "latest",
-        "current_version": "3.1.0",
-        "current_version_code": 30100,
+        "current_version": "3.3.0",
+        "current_version_code": 30300,
         "auto_check": True,
         "progress": 0,
         "downloaded_bytes": 0,
         "total_bytes": 0,
-        "message": "当前已是最新版本 v3.1.0",
+        "message": "当前已是最新版本 v3.3.0",
         "update": None,
         "server_package": None,
         "can_self_replace": False,
@@ -669,6 +685,10 @@ def outline_check(book: str, count: int = 1) -> dict[str, Any]:
 @app.get("/api/novel/engines")
 @app.post("/api/novel/engines/refresh")
 def engines() -> dict[str, Any]:
+    bridge = STATE["bridge"]
+    bridge_online = bool(bridge.get("online"))
+    is_cloud = bool(bridge.get("is_cloud"))
+    remote_reason = "" if (not is_cloud or bridge_online) else "Windows 电脑桌面端当前离线，请打开电脑上的「墨枢书阁」并保持云端桥接在线。"
     return {
         "ok": True,
         "engines": [
@@ -705,17 +725,108 @@ def engines() -> dict[str, Any]:
                 ],
                 "reason": "",
             },
-            {"id": "antigravity", "name": "Antigravity 本地引擎", "available": True, "default_model": "gemini-pro", "models": [{"id": "gemini-pro", "label": "Gemini Pro", "efforts": ["medium", "high"]}], "reason": ""},
-            {"id": "codex", "name": "ChatGPT（Codex）", "available": True, "default_model": "gpt-5.4", "models": [{"id": "gpt-5.4", "label": "GPT-5.4", "efforts": ["medium", "high"]}], "reason": ""},
+            {
+                "id": "antigravity",
+                "name": "Antigravity 本地引擎",
+                "available": (not is_cloud) or bridge_online,
+                "remote_desktop": is_cloud,
+                "desktop_only": False,
+                "bridge_online": bridge_online,
+                "default_model": "gemini-pro" if ((not is_cloud) or bridge_online) else "",
+                "models": (
+                    [{"id": "gemini-pro", "label": "Gemini Pro", "efforts": ["medium", "high"]}]
+                    if ((not is_cloud) or bridge_online)
+                    else []
+                ),
+                "reason": remote_reason,
+            },
+            {
+                "id": "codex",
+                "name": "ChatGPT（Codex）",
+                "available": (not is_cloud) or bridge_online,
+                "remote_desktop": is_cloud,
+                "desktop_only": False,
+                "bridge_online": bridge_online,
+                "default_model": "gpt-5.4" if ((not is_cloud) or bridge_online) else "",
+                "models": (
+                    [{"id": "gpt-5.4", "label": "GPT-5.4", "efforts": ["medium", "high"]}]
+                    if ((not is_cloud) or bridge_online)
+                    else []
+                ),
+                "reason": remote_reason,
+            },
         ],
         "updated_at": NOW,
+        "is_cloud": is_cloud,
+        "bridge": {
+            "online": bridge_online,
+            "paired": bool(bridge.get("paired")),
+            "desktop_name": str(bridge.get("desktop_name") or ""),
+            "last_seen_at": float(bridge.get("last_seen_at") or 0.0),
+        },
     }
 
 
 @app.post("/api/novel/engines/wake")
 def wake_engine(body: dict[str, Any]) -> dict[str, Any]:
     eng = str(body.get("engine") or "deepseek")
-    return {"ok": True, "engine": eng, "message": f"预览模式：{eng} 引擎连通正常"}
+    bridge = STATE["bridge"]
+    if bridge.get("is_cloud") and eng in ("antigravity", "codex") and not bridge.get("online"):
+        return {
+            "ok": False,
+            "engine": eng,
+            "bridge_offline": True,
+            "message": "Windows 电脑桌面端当前离线，无法唤醒本地引擎。请先启动电脑端「墨枢书阁」并确认桥接在线。",
+        }
+    return {
+        "ok": True,
+        "engine": eng,
+        "remote_desktop": bool(bridge.get("is_cloud") and eng in ("antigravity", "codex")),
+        "message": f"预览模式：{eng} 引擎连通正常",
+    }
+
+
+@app.get("/api/novel/bridge/status")
+def bridge_status() -> dict[str, Any]:
+    return {"ok": True, **deepcopy(STATE["bridge"])}
+
+
+@app.post("/api/novel/bridge/pair_code")
+def bridge_pair_code() -> dict[str, Any]:
+    now_ts = time.time()
+    return {"ok": True, "code": "K7M9P2QR", "expires_at": now_ts + 300, "ttl_seconds": 300}
+
+
+@app.post("/api/novel/bridge/connect")
+def bridge_connect(body: dict[str, Any]) -> dict[str, Any]:
+    code_or_key = str(body.get("code_or_key") or "").strip()
+    if not code_or_key:
+        raise HTTPException(status_code=400, detail="请输入配对码或设备通行密钥")
+    cloud_url = str(body.get("cloud_url") or STATE["bridge"]["cloud_url"]).strip()
+    STATE["bridge"].update(
+        online=True,
+        stale=False,
+        paired=True,
+        enabled=True,
+        connected=True,
+        status="connected",
+        cloud_url=cloud_url,
+        last_seen_at=time.time(),
+        last_error="",
+    )
+    return {"ok": True, **deepcopy(STATE["bridge"]), "message": "预览模式：已配对并连接云端桥接"}
+
+
+@app.post("/api/novel/bridge/reconnect")
+def bridge_reconnect() -> dict[str, Any]:
+    STATE["bridge"].update(online=True, stale=False, connected=True, status="connected", last_seen_at=time.time(), last_error="")
+    return {"ok": True, **deepcopy(STATE["bridge"]), "message": "预览模式：已触发云端桥接重连"}
+
+
+@app.post("/api/novel/bridge/disconnect")
+def bridge_disconnect() -> dict[str, Any]:
+    STATE["bridge"].update(online=False, stale=False, paired=False, enabled=False, connected=False, status="unconfigured", desktop_name="", last_seen_at=0.0)
+    return {"ok": True, **deepcopy(STATE["bridge"]), "disconnected": True}
 
 
 @app.get("/api/novel/tasks")
@@ -728,11 +839,14 @@ def get_tasks(book: str = "") -> dict[str, Any]:
 def submit_task(body: dict[str, Any]) -> dict[str, Any]:
     tid = f"task_{int(time.time() * 1000)}"
     workflow = str(body.get("workflow") or "serial")
+    eng = str(body.get("engine") or "deepseek")
+    exec_mode = "remote_desktop" if (STATE["bridge"].get("is_cloud") and eng in ("antigravity", "codex")) else "local"
     target_doc = str((body.get("params") or {}).get("target_doc") or "")
     task = {
         "task_id": tid, "book_id": str(body.get("book_id") or "qingshan_ji"),
-        "workflow": workflow, "engine": str(body.get("engine") or "deepseek"),
+        "workflow": workflow, "engine": eng,
         "model": str(body.get("model") or "deepseek-flash"), "effort": str(body.get("effort") or "high"),
+        "execution_mode": exec_mode, "params": {"execution_mode": exec_mode},
         "status": "completed", "stage": "done", "progress": 100, "chapter_count": int(body.get("count") or 1),
         "prompt": str(body.get("prompt") or ""), "logs": ["[预览模式] 模拟任务执行完毕"],
         "result": {"ok": True, "summary": "预览模式任务执行完毕", "content": "预览模式模拟生成的设定或正文结果。", "target_doc": target_doc},

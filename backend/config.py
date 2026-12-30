@@ -7,12 +7,16 @@ from pathlib import Path
 from typing import Any, Optional
 
 APP_NAME = "墨枢书阁"
-APP_VERSION = "3.2.0"
-APP_VERSION_CODE = 30200
-APP_RELEASE_NOTES = "v3.2.0 全面复刻番茄小说 App 原生前端：升级纯白通透+正统番茄橙视觉体系、移动端 4-Tab 底部原生导航栏与桌面左栏客户端壳层、3 列拟真书墙/列表双模与底部操作菜单、单层单书顶栏与番茄橙下划线 5-Tab、AI 桌面双栏工作台，以及 Android 夜间阅读状态栏联动与续读精准定位修复。"
+APP_VERSION = "3.3.0"
+APP_VERSION_CODE = 30300
+APP_RELEASE_NOTES = "v3.3.0 恢复并完善手机/云端远程控制 Windows 桌面端 Antigravity 与 ChatGPT/Codex 本地 AI 引擎：支持 8 位配对码一键接入云端、离线明确拦截提示、实时进度与日志流、章节/设定/记忆/插图双向增量同步及双端并发冲突原稿保护。"
 APK_COMPAT_VERSION = "2.5.1"
 
 DEFAULT_UPDATE_SERVER_URL = "https://scientificexploration.art/novel"
+DEFAULT_CLOUD_BRIDGE_URL = DEFAULT_UPDATE_SERVER_URL
+BRIDGE_TOKEN_HEADER = "X-Bridge-Token"
+BRIDGE_HEARTBEAT_TTL_SECONDS = 45.0
+BRIDGE_TASK_LEASE_SECONDS = 60.0
 
 DEVICE_COOKIE_NAME = "moshu_device_pass"
 DEVICE_COOKIE_MAX_AGE = 365 * 24 * 60 * 60

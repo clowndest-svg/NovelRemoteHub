@@ -3,6 +3,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from backend.novel import bridge_store
 from backend.novel.engines import antigravity, codex, deepseek
 from backend.novel.engines.workspace import (
     canonical_engine,
@@ -13,6 +14,8 @@ from backend.novel.engines.workspace import (
     selected_model,
 )
 
+CLOUD_BRIDGE_OFFLINE_REASON = "Windows 电脑桌面端当前离线，请打开电脑上的「墨枢书阁」并保持云端桥接在线。"
+
 
 def catalog(
     workspace_root: Union[str, Path],
@@ -20,8 +23,11 @@ def catalog(
     *,
     include_unavailable_deepseek: bool = True,
     is_cloud: bool = False,
+    user_settings: Optional[dict[str, Any]] = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """统一探测本机或云端 DeepSeek / Antigravity / Codex 三引擎可用状态与模型列表。"""
+    _ = (user_settings, force_refresh)
     resolved_root = resolve_workspace_root(workspace_root)
     engines_list: list[dict[str, Any]] = []
 
@@ -44,27 +50,57 @@ def catalog(
                 }
             )
 
+    bridge_online = bridge_store.is_online() if is_cloud else False
+    remote_map: dict[str, dict[str, Any]] = {}
+    if is_cloud and bridge_online:
+        for item in bridge_store.sanitize_engine_payload(bridge_store.get_engines()):
+            remote_map[str(item.get("id") or "").lower()] = item
+
     for identifier, name, discover_fn in (
         ("antigravity", "Antigravity", lambda: antigravity.discover(workspace_root=resolved_root)),
         ("codex", "ChatGPT（Codex）", lambda: codex.CLIENT.discover(workspace_root=resolved_root)),
     ):
         if is_cloud:
-            msg = (
-                f"{name} 仅支持在 Windows 桌面客户端本机运行；"
-                "手机/云端请切换「DeepSeek (官方直连 API)」并在全局设置中配置 API Key。"
-            )
-            engines_list.append(
-                {
-                    "id": identifier,
-                    "name": name,
-                    "available": False,
-                    "desktop_only": True,
-                    "models": [],
-                    "default_model": "",
-                    "error": msg,
-                    "reason": msg,
-                }
-            )
+            if bridge_online:
+                remote_item = dict(remote_map.get(identifier) or {})
+                if remote_item:
+                    remote_item.setdefault("id", identifier)
+                    remote_item.setdefault("name", name)
+                    remote_item["remote_desktop"] = True
+                    remote_item["desktop_only"] = False
+                    remote_item["bridge_online"] = True
+                    engines_list.append(remote_item)
+                else:
+                    msg = f"{name} 正在等待电脑端上报状态"
+                    engines_list.append(
+                        {
+                            "id": identifier,
+                            "name": name,
+                            "available": False,
+                            "remote_desktop": True,
+                            "desktop_only": False,
+                            "bridge_online": True,
+                            "models": [],
+                            "default_model": "",
+                            "error": msg,
+                            "reason": msg,
+                        }
+                    )
+            else:
+                engines_list.append(
+                    {
+                        "id": identifier,
+                        "name": name,
+                        "available": False,
+                        "remote_desktop": True,
+                        "desktop_only": False,
+                        "bridge_online": False,
+                        "models": [],
+                        "default_model": "",
+                        "error": CLOUD_BRIDGE_OFFLINE_REASON,
+                        "reason": CLOUD_BRIDGE_OFFLINE_REASON,
+                    }
+                )
             continue
         try:
             item = discover_fn()
@@ -85,7 +121,20 @@ def catalog(
                 }
             )
 
-    return {"engines": engines_list, "updated_at": time.time(), "is_cloud": bool(is_cloud)}
+    result: dict[str, Any] = {
+        "engines": engines_list,
+        "updated_at": time.time(),
+        "is_cloud": bool(is_cloud),
+    }
+    if is_cloud:
+        status = bridge_store.get_status()
+        result["bridge"] = {
+            "online": bool(status.get("online")),
+            "paired": bool(status.get("paired")),
+            "desktop_name": str(status.get("desktop_name") or ""),
+            "last_seen_at": float(status.get("last_seen_at") or 0.0),
+        }
+    return result
 
 
 def new_conversation(

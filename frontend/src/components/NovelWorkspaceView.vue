@@ -134,6 +134,7 @@
         :book-id="bookId"
         :book-title="bookTitle"
         :chapters="chapters"
+        :engines="engines"
         :default-engine="defaultEngine"
         @chapter-updated="onPublishChapterUpdated"
         @task-dispatched="onTaskDispatched"
@@ -188,7 +189,7 @@ import { requestChapter, requestChapterJson } from "../utils/chapterContent.js";
 import { requestDialog } from "../utils/dialogRequest.js";
 import { createLatestRequest, createNovelProgressQueue } from "../utils/latestRequest.js";
 import { formatWordCount, getBookId, getChapterKey, novelTypeLabel } from "../utils/novelLibrary.js";
-import { ACTIVE_BOOK_KEY } from "../utils/storageMigration.js";
+import { ACTIVE_BOOK_KEY, AGENT_PREFS_KEY } from "../utils/storageMigration.js";
 import AiCreationPanel from "./AiCreationPanel.vue";
 import ChapterCatalogPanel from "./ChapterCatalogPanel.vue";
 import ChapterEditorView from "./ChapterEditorView.vue";
@@ -203,6 +204,7 @@ const props = defineProps({
   tasks: { type: Array, default: () => [] },
   sseConnected: { type: Boolean, default: false },
   isCloud: { type: Boolean, default: false },
+  bridge: { type: Object, default: null },
   directReadRelPath: { type: String, default: "" },
   directReadSeq: { type: Number, default: 0 }
 });
@@ -259,6 +261,14 @@ const totalWords = computed(() =>
   chapters.value.reduce((acc, c) => acc + (Number(c.word_count || c.char_count) || 0), 0)
 );
 const defaultEngine = computed(() => {
+  try {
+    const prefs = JSON.parse(safeStorage.get(AGENT_PREFS_KEY) || "{}");
+    const savedId = prefs?._engine;
+    if (savedId) {
+      const saved = props.engines.find((e) => e.id === savedId);
+      if (saved && saved.available !== false) return saved.id;
+    }
+  } catch {}
   const avail = props.engines.find((e) => e.available !== false);
   if (avail) return avail.id;
   if (props.isCloud) {
